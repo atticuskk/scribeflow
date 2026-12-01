@@ -5,10 +5,9 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             OCRSettings().tabItem { Label("性能与 OCR", systemImage: "gauge.with.dots.needle.33percent") }
-            AISettingsTab().tabItem { Label("AI 清洗", systemImage: "sparkles") }
             GeneralSettings().tabItem { Label("通用与高级", systemImage: "gearshape") }
         }
-        .frame(width: 540)
+        .frame(width: 500)
         .padding(20)
     }
 }
@@ -53,15 +52,6 @@ private struct OCRSettings: View {
     }
 }
 
-private struct AISettingsTab: View {
-    var body: some View {
-        ScrollView {
-            AIConfigEditor()
-                .padding(4)
-        }
-    }
-}
-
 private struct GeneralSettings: View {
     @AppStorage(Preferences.openWhenDone) private var openWhenDone = false
     @AppStorage(Preferences.keepOCROutput) private var keepOCROutput = false
@@ -71,7 +61,7 @@ private struct GeneralSettings: View {
         Form {
             Toggle("完成后自动在 Finder 中打开输出文件夹", isOn: $openWhenDone)
             Toggle("在输出目录中额外保留 MinerU 原始结果（会增加磁盘占用，不影响重新生成）", isOn: $keepOCROutput)
-            Toggle("开发者模式（显示 OCR / AI 详细诊断信息）", isOn: $developerMode)
+            Toggle("开发者模式（显示 OCR 详细诊断信息）", isOn: $developerMode)
             if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
                 LabeledContent("版本", value: version)
             }

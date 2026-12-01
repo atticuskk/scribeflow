@@ -32,13 +32,6 @@ struct ContentView: View {
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    model.showAIConfigSheet = true
-                } label: {
-                    Label("AI：\(model.aiSummaryBadge)", systemImage: "sparkles")
-                }
-                .help("配置或测试 AI 清洗服务")
-
-                Button {
                     model.showLogSheet = true
                 } label: {
                     Label("运行日志", systemImage: "terminal")
@@ -48,10 +41,6 @@ struct ContentView: View {
         }
         .sheet(isPresented: $bindable.showLogSheet) {
             LogSheetView()
-                .environment(model)
-        }
-        .sheet(isPresented: $bindable.showAIConfigSheet) {
-            AIConfigSheet()
                 .environment(model)
         }
         .alert(
@@ -269,7 +258,7 @@ private struct PreflightBanner: View {
                         let chapters = info.existing?.chapters ?? 0
                         Text("该位置已有转换结果（\(chapters) 个章节）")
                             .font(.subheadline.weight(.medium))
-                        Text("可以直接进入章节工作台微调切分或运行 AI 清洗，无需重跑 OCR。")
+                        Text("可以直接进入章节工作台微调切分与标题层级，无需重跑 OCR。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -432,7 +421,7 @@ private struct ActionBar: View {
                 Button("停止并保存进度", role: .destructive) { model.cancel() }
                     .disabled(model.progress.phase == .cancelling)
             } else {
-                Text("转换完成后自动进入章节工作台，可所见即所得调整章节切分和运行 AI 清洗。")
+                Text("转换完成后自动进入章节工作台，可所见即所得调整章节切分。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

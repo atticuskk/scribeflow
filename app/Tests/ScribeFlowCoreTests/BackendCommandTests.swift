@@ -26,19 +26,17 @@ struct BackendCommandTests {
         #expect(command.environment.isEmpty)
     }
 
-    @Test func aiKeyGoesToEnvironmentNotArguments() {
+    @Test func reprocessWithOverridesHasCleanEnvironment() {
         var options = ConversionOptions()
+        options.chapterLevel = 2
         options.overridesFile = URL(fileURLWithPath: "/tmp/overrides.json")
-        options.ai = AIOptions(model: "deepseek-chat", baseURL: " https://api.deepseek.com/v1 ", apiKey: "sk-secret", concurrency: 6)
         let command = BackendCommand.reprocess(output: URL(fileURLWithPath: "/out"), options: options)
         #expect(command.arguments == [
             "-m", "scribeflow", "reprocess", "/out",
-            "--overrides-json", "/tmp/overrides.json",
-            "--ai", "--ai-model", "deepseek-chat", "--ai-base-url", "https://api.deepseek.com/v1", "--ai-concurrency", "6",
+            "--chapter-level", "2", "--overrides-json", "/tmp/overrides.json",
             "--events", "jsonl",
         ])
-        #expect(!command.arguments.contains("sk-secret"))
-        #expect(command.environment == ["SCRIBEFLOW_AI_API_KEY": "sk-secret"])
+        #expect(command.environment.isEmpty)
     }
 
     @Test func utilityCommandsFormatCleanly() {
@@ -52,20 +50,13 @@ struct BackendCommandTests {
             output: URL(fileURLWithPath: "/out"),
             chapterLevel: 2,
             crossPageMerge: false,
-            overridesFile: URL(fileURLWithPath: "/ov.json"),
-            useCachedAI: true,
-            aiModel: "deepseek-chat"
+            overridesFile: URL(fileURLWithPath: "/ov.json")
         )
         #expect(preview.arguments == [
             "-m", "scribeflow", "preview", "/out",
             "--chapter-level", "2", "--no-cross-page-merge",
             "--overrides-json", "/ov.json",
-            "--use-cached-ai", "--ai-model", "deepseek-chat",
         ])
-
-        let testAI = BackendCommand.testAI(AIOptions(model: "deepseek-chat", baseURL: "https://api.deepseek.com/v1", apiKey: "sk-topsecret"))
-        #expect(testAI.arguments == ["-m", "scribeflow", "test-ai", "--ai-model", "deepseek-chat", "--ai-base-url", "https://api.deepseek.com/v1"])
-        #expect(!testAI.arguments.contains("sk-topsecret"))
-        #expect(testAI.environment == ["SCRIBEFLOW_AI_API_KEY": "sk-topsecret"])
+        #expect(preview.environment.isEmpty)
     }
 }

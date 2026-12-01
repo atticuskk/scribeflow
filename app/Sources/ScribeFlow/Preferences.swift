@@ -12,11 +12,6 @@ enum Preferences {
     static let keepOCROutput = "keepOCROutput"
     static let crossPageMerge = "crossPageMerge"
     static let chapterLevel = "chapterLevel"  // 0 表示自动
-    static let useAI = "useAI"
-    static let aiProvider = "aiProvider"
-    static let aiModel = "aiModel"
-    static let aiBaseURL = "aiBaseURL"
-    static let aiConcurrency = "aiConcurrency"
     static let openWhenDone = "openWhenDone"
     static let developerMode = "developerMode"
 
@@ -46,49 +41,18 @@ enum Preferences {
             keepOCROutput: false,
             crossPageMerge: true,
             chapterLevel: 0,
-            useAI: false,
-            aiProvider: "deepseek",
-            aiModel: "",
-            aiBaseURL: "",
-            aiConcurrency: 4,
             openWhenDone: false,
             developerMode: false,
         ])
     }
 
-    enum OptionsError: LocalizedError {
-        case aiNotConfigured
-
-        var errorDescription: String? {
-            "尚未完成 AI 服务配置。请先选择服务商并填写模型名称和 API 密钥。"
-        }
-    }
-
-    static func currentAIOptions(
-        apiKey: String,
-        defaults: UserDefaults = .standard
-    ) -> AIOptions? {
-        let model = (defaults.string(forKey: aiModel) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !model.isEmpty else { return nil }
-        let baseURL = (defaults.string(forKey: aiBaseURL) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let providerID = defaults.string(forKey: aiProvider) ?? AIProviderPreset.match(baseURL: baseURL).id
-        let preset = AIProviderPreset.find(id: providerID)
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveKey = trimmedKey.isEmpty && !preset.requiresAPIKey ? "ollama" : trimmedKey
-        guard !effectiveKey.isEmpty else { return nil }
-        let concurrency = max(1, defaults.integer(forKey: aiConcurrency))
-        return AIOptions(model: model, baseURL: baseURL, apiKey: effectiveKey, concurrency: concurrency)
-    }
-
     static func conversionOptions(
-        includeAI: Bool,
-        apiKey: String,
         chapterLevel: Int? = nil,
         crossPageMerge: Bool? = nil,
         pageRange: String? = nil,
         overridesFile: URL? = nil,
         defaults: UserDefaults = .standard
-    ) throws -> ConversionOptions {
+    ) -> ConversionOptions {
         var options = ConversionOptions()
         options.profile = PerformanceProfile(rawValue: defaults.string(forKey: performanceProfile) ?? "") ?? .quiet
         options.language = defaults.string(forKey: language) ?? "ch"
@@ -97,7 +61,7 @@ enum Preferences {
         options.tableEnable = defaults.bool(forKey: tableEnable)
         options.modelSource = defaults.string(forKey: modelSource) ?? "modelscope"
         options.keepOCROutput = defaults.bool(forKey: keepOCROutput)
-        options.crossPageMerge = crossPageMerge ?? defaults.bool(forKey: crossPageMergeKey)
+        options.crossPageMerge = crossPageMerge ?? defaults.bool(forKey: Self.crossPageMerge)
         if let explicit = chapterLevel {
             options.chapterLevel = (1...6).contains(explicit) ? explicit : nil
         } else {
@@ -106,14 +70,6 @@ enum Preferences {
         }
         options.pageRange = pageRange
         options.overridesFile = overridesFile
-        if includeAI {
-            guard let ai = currentAIOptions(apiKey: apiKey, defaults: defaults) else {
-                throw OptionsError.aiNotConfigured
-            }
-            options.ai = ai
-        }
         return options
     }
-
-    private static var crossPageMergeKey: String { crossPageMerge }
 }

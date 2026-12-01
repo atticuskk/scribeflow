@@ -1,20 +1,6 @@
 import Foundation
 
-public struct AIOptions: Equatable, Sendable {
-    public var model: String
-    public var baseURL: String
-    public var apiKey: String
-    public var concurrency: Int
-
-    public init(model: String, baseURL: String = "", apiKey: String, concurrency: Int = 4) {
-        self.model = model
-        self.baseURL = baseURL
-        self.apiKey = apiKey
-        self.concurrency = max(1, concurrency)
-    }
-}
-
-/// 一次转换或重新生成的用户选项。
+/// 一次转换或重新生成的用户选项（桌面端全程离线，不含在线 API 密钥配置）。
 public struct ConversionOptions: Equatable, Sendable {
     public var overwrite = false
     public var fresh = false
@@ -30,7 +16,6 @@ public struct ConversionOptions: Equatable, Sendable {
     public var tableEnable = true
     public var modelSource = "modelscope"
     public var overridesFile: URL?
-    public var ai: AIOptions?
 
     public init() {}
 }
@@ -44,11 +29,8 @@ public enum BackendCommand: Equatable, Sendable {
         output: URL,
         chapterLevel: Int?,
         crossPageMerge: Bool,
-        overridesFile: URL?,
-        useCachedAI: Bool,
-        aiModel: String?
+        overridesFile: URL?
     )
-    case testAI(AIOptions)
 
     public var arguments: [String] {
         var arguments = ["-m", "scribeflow"]
@@ -86,7 +68,7 @@ public enum BackendCommand: Equatable, Sendable {
                 arguments += ["--output", output.path]
             }
 
-        case let .preview(output, chapterLevel, crossPageMerge, overridesFile, useCachedAI, aiModel):
+        case let .preview(output, chapterLevel, crossPageMerge, overridesFile):
             arguments += ["preview", output.path]
             if let level = chapterLevel {
                 arguments += ["--chapter-level", String(level)]
@@ -97,19 +79,6 @@ public enum BackendCommand: Equatable, Sendable {
             if let overridesFile {
                 arguments += ["--overrides-json", overridesFile.path]
             }
-            if useCachedAI {
-                arguments.append("--use-cached-ai")
-                if let aiModel, !aiModel.isEmpty {
-                    arguments += ["--ai-model", aiModel]
-                }
-            }
-
-        case let .testAI(ai):
-            arguments += ["test-ai", "--ai-model", ai.model]
-            let baseURL = ai.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !baseURL.isEmpty {
-                arguments += ["--ai-base-url", baseURL]
-            }
         }
         return arguments
     }
@@ -118,24 +87,7 @@ public enum BackendCommand: Equatable, Sendable {
         if let level = options.chapterLevel { arguments += ["--chapter-level", String(level)] }
         if !options.crossPageMerge { arguments.append("--no-cross-page-merge") }
         if let overrides = options.overridesFile { arguments += ["--overrides-json", overrides.path] }
-        if let ai = options.ai {
-            arguments += ["--ai", "--ai-model", ai.model]
-            let baseURL = ai.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !baseURL.isEmpty { arguments += ["--ai-base-url", baseURL] }
-            if ai.concurrency != 4 { arguments += ["--ai-concurrency", String(ai.concurrency)] }
-        }
     }
 
-    /// 通过环境变量而不是命令行参数传递密钥，避免出现在进程列表里。
-    public var environment: [String: String] {
-        switch self {
-        case let .convert(_, _, options), let .reprocess(_, options):
-            guard let ai = options.ai else { return [:] }
-            return ["SCRIBEFLOW_AI_API_KEY": ai.apiKey]
-        case let .testAI(ai):
-            return ["SCRIBEFLOW_AI_API_KEY": ai.apiKey]
-        case .inspect, .preview:
-            return [:]
-        }
-    }
+    public var environment: [String: String] { [:] }
 }

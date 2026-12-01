@@ -77,11 +77,10 @@ flowchart LR
 
 `app/` 为 SwiftPM 包：
 
-- `ScribeFlowCore`（仅依赖 Foundation）：事件解码、`BackendModels`（性能档位、探测/预览/AI 测试模型）、`BackendCommand`、`BackendProcess`（流式任务）、`BackendQuery`（后台线程 JSON 短查询）、`ConversionProgress`（含速度/ETA/内存/AI 进度状态机）。
-- `ScribeFlow`（SwiftUI + AppKit）：
+- `ScribeFlowCore`（仅依赖 Foundation）：事件解码、`BackendModels`（性能档位、探测/预览模型）、`BackendCommand`、`BackendProcess`（流式任务）、`BackendQuery`（后台线程 JSON 短查询）、`ConversionProgress`（含速度/ETA/内存状态机）。
+- `ScribeFlow`（SwiftUI + AppKit，完全离线、无 API Key 或钥匙串依赖）：
   - `LogStore` 从 `AppModel` 彻底分离，日志区在独立弹窗中使用原生 AppKit `NSTextView`（`NativeLogView`）增量展示，平时零渲染开销。
   - `ContentView` 采用双栏结构：左侧 `RecentStore` 管理最近书籍，主区在“转换 PDF（含前置状态感知条与性能档位）”与“章节工作台（`ChapterWorkbenchView`）”间无缝切换。
-  - `AIConfigSheet` / `AIProviderPreset` 提供 DeepSeek、OpenAI、智谱 GLM、硅基流动、通义千问、本地 Ollama 与自定义接口预设，自动保存钥匙串并支持一键连通性测试。
   - 所有文件选择面板均采用非阻塞异步 `NSOpenPanel.begin`。
 
 ## 测试

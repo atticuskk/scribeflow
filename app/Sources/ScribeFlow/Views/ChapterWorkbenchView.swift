@@ -155,25 +155,6 @@ struct ChapterWorkbenchView: View {
                 }
 
                 Spacer()
-
-                HStack(spacing: 8) {
-                    Button {
-                        model.showAIConfigSheet = true
-                    } label: {
-                        Label("AI：\(model.aiSummaryBadge)", systemImage: "sparkles")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button {
-                        model.applyWorkbenchChanges(withAI: true)
-                    } label: {
-                        Label(preview.hasAICache ? "使用 AI 清洗（有缓存）" : "运行 AI 清洗", systemImage: "wand.and.stars")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(model.progress.isActive)
-                }
             }
         }
         .padding(12)
@@ -370,7 +351,7 @@ struct ChapterWorkbenchView: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Button {
-                model.applyWorkbenchChanges(withAI: false)
+                model.applyWorkbenchChanges()
             } label: {
                 Label(
                     model.workbenchDirty ? "应用预览并更新 Markdown" : "按当前设置重新生成",

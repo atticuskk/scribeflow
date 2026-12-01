@@ -24,7 +24,7 @@ enum PageRangeMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// 主界面状态协调器。日志流已拆分到独立的 `LogStore`，高频日志不再触发表单与工作台重绘。
+/// 主界面状态协调器（纯本地离线流程）。日志流拆分到独立 `LogStore`，不触发主界面重绘。
 @MainActor
 @Observable
 final class AppModel {
@@ -55,16 +55,10 @@ final class AppModel {
     var workbenchChapterLevel = 0  // 0 表示自动
     var workbenchCrossPageMerge = true
     var workbenchHeadingOverrides: [String: Int] = [:]
-    var workbenchUseCachedAI = false
     private(set) var workbenchDirty = false
 
-    // MARK: 弹窗与 AI 状态
+    // MARK: 日志弹窗
     var showLogSheet = false
-    var showAIConfigSheet = false
-    var pendingAITriggerAfterConfig = false
-    private(set) var cachedAPIKey = ""
-    private(set) var isTestingAI = false
-    private(set) var aiTestResult: AITestResult?
 
     @ObservationIgnored private var process: BackendProcess?
     @ObservationIgnored private var lastCommand: BackendCommand?
@@ -73,10 +67,6 @@ final class AppModel {
     @ObservationIgnored private var inspectTask: Task<Void, Never>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var tempOverridesURL: URL?
-
-    init() {
-        cachedAPIKey = KeychainStore.loadAPIKey()
-    }
 
     var proposedOutput: URL? {
         guard let inputPDF, let outputParent else { return nil }
@@ -98,17 +88,6 @@ final class AppModel {
 
     var canStart: Bool {
         proposedOutput != nil && !progress.isActive
-    }
-
-    var isAIConfigured: Bool {
-        Preferences.currentAIOptions(apiKey: cachedAPIKey) != nil
-    }
-
-    var aiSummaryBadge: String {
-        let model = (UserDefaults.standard.string(forKey: Preferences.aiModel) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isAIConfigured, !model.isEmpty else { return "未配置" }
-        return model
     }
 
     // MARK: 选择文件（全部异步非阻塞）
@@ -242,9 +221,7 @@ final class AppModel {
                         output: outputURL,
                         chapterLevel: nil,
                         crossPageMerge: true,
-                        overridesFile: nil,
-                        useCachedAI: false,
-                        aiModel: nil
+                        overridesFile: nil
                     ),
                     runtime: runtime,
                     as: PreviewResult.self
@@ -254,13 +231,10 @@ final class AppModel {
                 self.workbenchChapterLevel = saved.chapterLevelRequested ?? 0
                 self.workbenchCrossPageMerge = saved.crossPageMerge
                 self.workbenchHeadingOverrides = saved.headingOverrides
-                self.workbenchUseCachedAI = saved.aiModel != nil && initial.hasAICache
 
-                // 如果已保存的清洗配置与默认不同，按已保存配置再同步一次预览
                 let needsSync = self.workbenchChapterLevel != 0
                     || !self.workbenchCrossPageMerge
                     || !self.workbenchHeadingOverrides.isEmpty
-                    || self.workbenchUseCachedAI
                 if needsSync {
                     self.preview = initial
                     await self.performPreviewRefresh(output: outputURL, markDirty: false)
@@ -321,15 +295,12 @@ final class AppModel {
             let overridesURL = try writeTempOverridesIfNeeded(workbenchHeadingOverrides)
             defer { if let overridesURL { try? FileManager.default.removeItem(at: overridesURL) } }
             let level = (1...6).contains(workbenchChapterLevel) ? workbenchChapterLevel : nil
-            let aiModel = UserDefaults.standard.string(forKey: Preferences.aiModel)
             let result = try await BackendQuery.runJSON(
                 .preview(
                     output: output,
                     chapterLevel: level,
                     crossPageMerge: workbenchCrossPageMerge,
-                    overridesFile: overridesURL,
-                    useCachedAI: workbenchUseCachedAI,
-                    aiModel: aiModel
+                    overridesFile: overridesURL
                 ),
                 runtime: runtime,
                 as: PreviewResult.self
@@ -349,26 +320,20 @@ final class AppModel {
 
     func startConversion(overwrite: Bool = false, fresh: Bool = false) {
         guard let input = inputPDF, let output = proposedOutput else { return }
-        do {
-            var options = try Preferences.conversionOptions(
-                includeAI: false,
-                apiKey: cachedAPIKey,
-                chapterLevel: nil,
-                pageRange: effectivePageRange
-            )
-            options.overwrite = overwrite
-            options.fresh = fresh
-            recents.record(
-                title: input.deletingPathExtension().lastPathComponent,
-                inputPath: input.path,
-                outputPath: output.path,
-                pageCount: inspectResult?.pageCount ?? 0,
-                isCompleted: false
-            )
-            run(.convert(input: input, output: output, options: options))
-        } catch {
-            alertMessage = error.localizedDescription
-        }
+        var options = Preferences.conversionOptions(
+            chapterLevel: nil,
+            pageRange: effectivePageRange
+        )
+        options.overwrite = overwrite
+        options.fresh = fresh
+        recents.record(
+            title: input.deletingPathExtension().lastPathComponent,
+            inputPath: input.path,
+            outputPath: output.path,
+            pageCount: inspectResult?.pageCount ?? 0,
+            isCompleted: false
+        )
+        run(.convert(input: input, output: output, options: options))
     }
 
     func retry(_ change: (inout ConversionOptions) -> Void = { _ in }) {
@@ -378,21 +343,14 @@ final class AppModel {
         run(.convert(input: input, output: output, options: updated))
     }
 
-    func applyWorkbenchChanges(withAI: Bool = false) {
+    func applyWorkbenchChanges() {
         guard let target = workbenchOutput else { return }
-        if withAI && !isAIConfigured {
-            pendingAITriggerAfterConfig = true
-            showAIConfigSheet = true
-            return
-        }
         do {
             let overridesURL = try writeTempOverridesIfNeeded(workbenchHeadingOverrides)
             cleanupTempOverrides()
             tempOverridesURL = overridesURL
             let level = (1...6).contains(workbenchChapterLevel) ? workbenchChapterLevel : nil
-            let options = try Preferences.conversionOptions(
-                includeAI: withAI,
-                apiKey: cachedAPIKey,
+            let options = Preferences.conversionOptions(
                 chapterLevel: level,
                 crossPageMerge: workbenchCrossPageMerge,
                 overridesFile: overridesURL
@@ -414,53 +372,6 @@ final class AppModel {
         onBackendExit = done
         if progress.phase != .cancelling { cancel() }
         return true
-    }
-
-    // MARK: AI 配置与连通性测试
-
-    func saveAPIKey(_ value: String) -> String? {
-        do {
-            try KeychainStore.saveAPIKey(value)
-            cachedAPIKey = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            return nil
-        } catch {
-            return error.localizedDescription
-        }
-    }
-
-    func testAIConnection(model: String, baseURL: String, apiKey: String) {
-        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preset = AIProviderPreset.match(baseURL: trimmedURL)
-        let effectiveKey = trimmedKey.isEmpty && !preset.requiresAPIKey ? "ollama" : trimmedKey
-
-        isTestingAI = true
-        aiTestResult = nil
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let runtime = try BackendRuntime.locate()
-                let result = try await BackendQuery.runJSON(
-                    .testAI(AIOptions(model: trimmedModel, baseURL: trimmedURL, apiKey: effectiveKey)),
-                    runtime: runtime,
-                    as: AITestResult.self,
-                    allowNonZeroExit: true
-                )
-                self.aiTestResult = result
-                self.isTestingAI = false
-            } catch {
-                self.aiTestResult = AITestResult(
-                    ok: false, model: trimmedModel, baseURL: trimmedURL,
-                    latencyMs: nil, jsonModeSupported: nil, error: error.localizedDescription
-                )
-                self.isTestingAI = false
-            }
-        }
-    }
-
-    func clearAITestResult() {
-        aiTestResult = nil
     }
 
     // MARK: 内部执行
@@ -503,7 +414,6 @@ final class AppModel {
                     isCompleted: true
                 )
                 if openWhenDone { NSWorkspace.shared.open(url) }
-                // 转换或重新生成完成后自动进入/刷新章节预览工作台
                 openWorkbench(for: url)
             }
         case let .log(line):

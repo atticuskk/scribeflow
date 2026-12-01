@@ -140,8 +140,6 @@ struct FailureView: View {
             return "单段处理时间过长。可切换到“省心后台”档位后继续转换，已完成页面会自动保留。"
         case .ocrUnavailable:
             return "应用内置的 MinerU 无法启动，请重新安装 ScribeFlow。"
-        case .aiConfig, .aiFailed:
-            return "OCR 结果已完整保留。可打开 AI 配置测试连接后重试，或直接不使用 AI 重新生成。"
         default:
             return failure.resumable ? "已完成的页面已保存，继续转换会自动跳过（即使切换性能档位也不丢进度）。" : nil
         }
@@ -155,9 +153,6 @@ struct FailureView: View {
                 .buttonStyle(.borderedProminent)
         case .workspaceConflict:
             Button("放弃旧进度，重新开始") { model.retry { $0.fresh = true } }
-                .buttonStyle(.borderedProminent)
-        case .aiConfig, .aiFailed:
-            Button("检查 AI 配置…") { model.showAIConfigSheet = true }
                 .buttonStyle(.borderedProminent)
         default:
             if failure.resumable {

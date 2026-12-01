@@ -66,7 +66,6 @@ public struct ExistingOutputInfo: Codable, Equatable, Sendable {
     public var createdAt: String?
     public var pageRange: String?
     public var hasBlocks: Bool
-    public var hasAICache: Bool
 
     enum CodingKeys: String, CodingKey {
         case chapters
@@ -74,7 +73,6 @@ public struct ExistingOutputInfo: Codable, Equatable, Sendable {
         case createdAt = "created_at"
         case pageRange = "page_range"
         case hasBlocks = "has_blocks"
-        case hasAICache = "has_ai_cache"
     }
 }
 
@@ -199,14 +197,12 @@ public struct SavedCleaning: Codable, Equatable, Sendable {
     public var chapterLevel: Int?
     public var chapterLevelRequested: Int?
     public var crossPageMerge: Bool
-    public var aiModel: String?
     public var headingOverrides: [String: Int]
 
     enum CodingKeys: String, CodingKey {
         case chapterLevel = "chapter_level"
         case chapterLevelRequested = "chapter_level_requested"
         case crossPageMerge = "cross_page_merge"
-        case aiModel = "ai_model"
         case headingOverrides = "heading_overrides"
     }
 }
@@ -223,7 +219,6 @@ public struct PreviewResult: Codable, Equatable, Sendable {
     public var headings: [HeadingPreview]
     public var stats: CleaningStats
     public var auditSamples: [AuditSample]
-    public var hasAICache: Bool
     public var savedCleaning: SavedCleaning
 
     public var sortedLevels: [(level: Int, count: Int)] {
@@ -242,41 +237,6 @@ public struct PreviewResult: Codable, Equatable, Sendable {
         case autoLevel = "auto_level"
         case effectiveLevel = "effective_level"
         case auditSamples = "audit_samples"
-        case hasAICache = "has_ai_cache"
         case savedCleaning = "saved_cleaning"
-    }
-}
-
-// MARK: - scribeflow test-ai 结果
-
-public struct AITestResult: Codable, Equatable, Sendable {
-    public var ok: Bool
-    public var model: String?
-    public var baseURL: String?
-    public var latencyMs: Int?
-    public var jsonModeSupported: Bool?
-    public var error: String?
-
-    public init(
-        ok: Bool,
-        model: String? = nil,
-        baseURL: String? = nil,
-        latencyMs: Int? = nil,
-        jsonModeSupported: Bool? = nil,
-        error: String? = nil
-    ) {
-        self.ok = ok
-        self.model = model
-        self.baseURL = baseURL
-        self.latencyMs = latencyMs
-        self.jsonModeSupported = jsonModeSupported
-        self.error = error
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case ok, model, error
-        case baseURL = "base_url"
-        case latencyMs = "latency_ms"
-        case jsonModeSupported = "json_mode_supported"
     }
 }

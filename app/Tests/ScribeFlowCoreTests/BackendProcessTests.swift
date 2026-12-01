@@ -17,8 +17,7 @@ struct BackendProcessTests {
         printf '%s' '{"event": "failed", "code": "cancelled", "message": "m", "resumable": true, "log": null}'
         exit 3
         """)
-        var options = ConversionOptions()
-        options.ai = AIOptions(model: "m", apiKey: "k")
+        let options = ConversionOptions()
         let process = BackendProcess(runtime: runtime, command: .reprocess(output: URL(fileURLWithPath: "/o"), options: options))
         var outputs: [BackendOutput] = []
         for await output in try process.start() { outputs.append(output) }

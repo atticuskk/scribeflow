@@ -32,7 +32,6 @@ struct ScribeFlowApp: App {
 
         Settings {
             SettingsView()
-                .environment(appDelegate.model)
         }
     }
 }
