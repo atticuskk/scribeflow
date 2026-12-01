@@ -1,4 +1,4 @@
-"""启动子进程并保证能连同其子进程一起终止。"""
+"""启动子进程并保证能连同其子进程一起终止，同时支持优先级降级与进程组内存采样。"""
 
 from __future__ import annotations
 
@@ -49,8 +49,14 @@ class ProcessResult:
     tail: tuple[str, ...]
 
 
-def popen_group(command: Sequence[str], *, env: dict[str, str], stdin_pipe: bool = False) -> subprocess.Popen[str]:
-    return subprocess.Popen(
+def popen_group(
+    command: Sequence[str],
+    *,
+    env: dict[str, str],
+    stdin_pipe: bool = False,
+    niceness: int = 0,
+) -> subprocess.Popen[str]:
+    process = subprocess.Popen(
         list(command),
         stdin=subprocess.PIPE if stdin_pipe else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -61,6 +67,46 @@ def popen_group(command: Sequence[str], *, env: dict[str, str], stdin_pipe: bool
         env=env,
         start_new_session=True,  # 独立进程组，便于整组终止
     )
+    if niceness > 0:
+        _lower_group_priority(process.pid, niceness)
+    return process
+
+
+def _lower_group_priority(pgid: int, niceness: int) -> None:
+    """在 POSIX 上降低整个进程组的 CPU 调度优先级（无需 fork hook，多线程安全）。"""
+
+    with contextlib.suppress(AttributeError, OSError):
+        os.setpriority(os.PRIO_PGRP, pgid, niceness)
+
+
+def group_rss_bytes(pgid: int) -> int:
+    """统计同一进程组所有存活进程的常驻内存总和（字节）。不可用时返回 0。"""
+
+    try:
+        completed = subprocess.run(
+            ["ps", "-e", "-o", "pgid=,rss="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if completed.returncode != 0:
+        return 0
+    total_kib = 0
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            proc_pgid = int(parts[0])
+            rss_kib = int(parts[1])
+        except ValueError:
+            continue
+        if proc_pgid == pgid:
+            total_kib += max(0, rss_kib)
+    return total_kib * 1024
 
 
 def terminate_group(process: subprocess.Popen[str], *, grace_seconds: float = 3.0) -> None:
@@ -125,12 +171,13 @@ def run_streaming(
     logger: logging.Logger,
     prefix: str,
     on_line: Callable[[str], None] | None = None,
+    niceness: int = 0,
 ) -> ProcessResult:
     """运行命令，逐行写日志；无论正常结束还是被取消，都不留下子进程。"""
 
     tail: deque[str] = deque(maxlen=20)
     progress = ProgressFilter()
-    process = popen_group(command, env=env)
+    process = popen_group(command, env=env, niceness=niceness)
     try:
         assert process.stdout is not None
         for raw in process.stdout:

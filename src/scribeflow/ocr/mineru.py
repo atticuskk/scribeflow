@@ -1,14 +1,15 @@
 """MinerU 适配器。
 
-默认先启动一个常驻的 ``mineru-api`` 服务，再让每个分段的 ``mineru`` 客户端通过
-``--api-url`` 连接它，这样整本书只加载一次模型。服务意外退出时会自动重启并重试该分段一次。
-``shared_server=False`` 时退回旧方式：每个分段由 ``mineru`` 自行启动临时服务。
+默认先启动一个带资源治理的常驻 ``mineru-api`` 服务，并通过进程内 HTTP 客户端直接提交
+``/tasks`` 请求（仅回传 ``content_list`` 和图片，跳过客户端子进程冷启与调试框可视化渲染），
+整本书只加载一次模型，并在每段结束后巡检内存，超阈值时于段边界平滑重启服务。
+
+``shared_server=False`` 或 ``direct_api=False`` 时回退到 ``mineru`` 命令行子进程模式。
 """
 
 from __future__ import annotations
 
 import importlib.util
-import json
 import logging
 import os
 import shutil
@@ -17,23 +18,34 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
+import zipfile
 from pathlib import Path
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
+from urllib.parse import urljoin
+
+import httpx
 
 from scribeflow.domain import Block
 from scribeflow.errors import ErrorCode, OcrError
 from scribeflow.ocr.engine import OcrSettings, SegmentJob
 from scribeflow.ocr.mineru_format import find_content_list, load_blocks
-from scribeflow.ocr.process import close_gracefully, popen_group, pump_output, run_streaming, terminate_group
+from scribeflow.ocr.process import (
+    close_gracefully,
+    group_rss_bytes,
+    popen_group,
+    pump_output,
+    run_streaming,
+    terminate_group,
+)
+from scribeflow.ocr.profile import PerformanceProfile, build_profile
 
 logger = logging.getLogger(__name__)
 
 CLIENT_MODULE = "mineru.cli.client"
 SERVER_MODULE = "mineru.cli.fast_api"
 TIMEOUT_ENV = "MINERU_TASK_RESULT_TIMEOUT_SECONDS"
+POLL_INTERVAL_SECONDS = 0.4
 
 
 def _module_available(name: str) -> bool:
@@ -51,7 +63,7 @@ def resolve_commands(explicit: Path | None) -> tuple[list[str], list[str]]:
             raise OcrError(f"指定的 MinerU 程序不可执行：{explicit}", code=ErrorCode.OCR_UNAVAILABLE)
         server = explicit.with_name("mineru-api")
         return [str(explicit)], [str(server)] if server.is_file() else [sys.executable, "-m", SERVER_MODULE]
-    if _module_available(CLIENT_MODULE):
+    if _module_available(CLIENT_MODULE) or _module_available(SERVER_MODULE):
         return [sys.executable, "-m", CLIENT_MODULE], [sys.executable, "-m", SERVER_MODULE]
     client_path, server_path = shutil.which("mineru"), shutil.which("mineru-api")
     if client_path and server_path:
@@ -67,12 +79,38 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-class MinerUServer:
-    """一个常驻的 mineru-api 进程。"""
+def _extract_zip_safely(zip_path: Path, destination: Path) -> None:
+    """安全解压 ZIP 到 destination，防止路径穿越（Zip Slip）。"""
 
-    def __init__(self, command: list[str], env: dict[str, str], *, startup_timeout: float = 600.0) -> None:
+    root = destination.resolve()
+    with zipfile.ZipFile(zip_path) as archive:
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            target = (root / member.filename).resolve()
+            if not target.is_relative_to(root):
+                raise OcrError(f"MinerU 返回的压缩包包含非法路径：{member.filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(member) as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+class MinerUServer:
+    """一个常驻的 mineru-api 进程，带调度降级、自动清理和 RSS 采样能力。"""
+
+    def __init__(
+        self,
+        command: list[str],
+        env: dict[str, str],
+        *,
+        profile: PerformanceProfile,
+        rss_recycle_mb: int | None = None,
+        startup_timeout: float = 600.0,
+    ) -> None:
         self._command = command
         self._env = env
+        self._profile = profile
+        self._rss_recycle_mb = profile.rss_recycle_mb if rss_recycle_mb is None else max(0, rss_recycle_mb)
         self._startup_timeout = startup_timeout
         self._process: subprocess.Popen[str] | None = None
         self._output_root: tempfile.TemporaryDirectory[str] | None = None
@@ -82,38 +120,58 @@ class MinerUServer:
     def running(self) -> bool:
         return self._process is not None and self._process.poll() is None
 
+    @property
+    def pid(self) -> int | None:
+        return self._process.pid if self._process is not None else None
+
+    def rss_mb(self) -> int | None:
+        if not self.running or self._process is None:
+            return None
+        rss = group_rss_bytes(self._process.pid)
+        return rss // (1024 * 1024) if rss > 0 else None
+
+    def needs_recycle(self) -> tuple[bool, int | None]:
+        rss = self.rss_mb()
+        if rss is None or self._rss_recycle_mb <= 0:
+            return False, rss
+        return rss >= self._rss_recycle_mb, rss
+
     def start(self) -> None:
         self.stop()
         port = _free_port()
         self.url = f"http://127.0.0.1:{port}"
         self._output_root = tempfile.TemporaryDirectory(prefix="scribeflow-mineru-api-")
-        env = {
-            **self._env,
-            "MINERU_API_OUTPUT_ROOT": self._output_root.name,
-            "MINERU_API_DISABLE_ACCESS_LOG": "1",
-            "MINERU_API_SHUTDOWN_ON_STDIN_EOF": "1",  # 关闭 stdin 即请求服务正常退出
-        }
-        logger.info("启动 MinerU 服务：%s", self.url)
+        env = self._profile.server_env(self._env)
+        env.update(
+            {
+                "MINERU_API_OUTPUT_ROOT": self._output_root.name,
+                "MINERU_API_DISABLE_ACCESS_LOG": "1",
+                "MINERU_API_SHUTDOWN_ON_STDIN_EOF": "1",  # 关闭 stdin 即请求服务正常退出
+            }
+        )
+        logger.info("启动 MinerU 服务：%s（%s）", self.url, self._profile.describe())
         command = [*self._command, "--host", "127.0.0.1", "--port", str(port)]
-        self._process = popen_group(command, env=env, stdin_pipe=True)
+        self._process = popen_group(command, env=env, stdin_pipe=True, niceness=self._profile.niceness)
         pump_output(self._process, logging.getLogger("scribeflow.mineru"), "MinerU 服务")
         self._wait_until_healthy()
 
     def _wait_until_healthy(self) -> None:
         deadline = time.monotonic() + self._startup_timeout
         last_error = ""
-        while time.monotonic() < deadline:
-            if not self.running:
-                raise OcrError("MinerU 服务启动失败，详情见日志。", code=ErrorCode.OCR_SERVER)
-            try:
-                with urllib.request.urlopen(f"{self.url}/health", timeout=5) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
-                    if payload.get("status") == "healthy":
-                        logger.info("MinerU 服务就绪（版本 %s）", payload.get("version", "未知"))
-                        return
-            except (OSError, urllib.error.URLError, ValueError) as exc:
-                last_error = str(exc)
-            time.sleep(1.0)
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
+            while time.monotonic() < deadline:
+                if not self.running:
+                    raise OcrError("MinerU 服务启动失败，详情见日志。", code=ErrorCode.OCR_SERVER)
+                try:
+                    response = client.get(f"{self.url}/health")
+                    if response.status_code == 200:
+                        payload = response.json()
+                        if isinstance(payload, dict) and payload.get("status") == "healthy":
+                            logger.info("MinerU 服务就绪（版本 %s）", payload.get("version", "未知"))
+                            return
+                except (OSError, httpx.HTTPError, ValueError) as exc:
+                    last_error = str(exc)
+                time.sleep(0.5)
         raise OcrError(f"等待 MinerU 服务就绪超时：{last_error}", code=ErrorCode.OCR_SERVER)
 
     def stop(self, *, graceful: bool = False) -> None:
@@ -134,15 +192,27 @@ class MinerUServer:
 class MinerUEngine:
     def __init__(self, settings: OcrSettings) -> None:
         self.settings = settings
+        self.profile = build_profile(settings.performance_mode)
         self._client: list[str] = []
         self._server: MinerUServer | None = None
         self._env: dict[str, str] = {}
+        self._needs_recycle = False
+        self.last_rss_mb: int | None = None
+
+    @property
+    def _use_direct_api(self) -> bool:
+        return self._server is not None and self.settings.direct_api
 
     def __enter__(self) -> Self:
         self._client, server_command = resolve_commands(self.settings.mineru)
         self._env = {**os.environ, "MINERU_MODEL_SOURCE": self.settings.model_source}
         if self.settings.shared_server:
-            self._server = MinerUServer(server_command, self._env)
+            self._server = MinerUServer(
+                server_command,
+                self._env,
+                profile=self.profile,
+                rss_recycle_mb=self.settings.rss_recycle_mb,
+            )
             try:
                 self._server.start()
             except BaseException:
@@ -159,38 +229,168 @@ class MinerUEngine:
         if self._server is not None:
             self._server.stop(graceful=exc_type is None)
 
+    def memory_mb(self) -> int | None:
+        return self.last_rss_mb
+
     def diagnostics(self) -> dict[str, str]:
+        mode = "HTTP 直连" if self._use_direct_api else ("CLI 共享服务" if self._server else "每段临时启动")
+        formula_flag = "开" if self.settings.formula_enable else "关"
+        table_flag = "开" if self.settings.table_enable else "关"
         return {
             "引擎": "MinerU",
-            "客户端命令": " ".join(self._client),
-            "服务": self._server.url if self._server else "每段临时启动",
+            "通信模式": mode,
+            "性能档位": self.profile.describe(),
+            "服务": self._server.url if self._server else "无",
             "backend": self.settings.backend,
             "method": self.settings.method,
             "language": self.settings.language,
+            "公式 / 表格": f"{formula_flag} / {table_flag}",
             "模型源": self.settings.model_source,
             "模型缓存": _model_cache_hint(self.settings.model_source),
             "Python": sys.executable,
         }
 
     def recognize(self, job: SegmentJob) -> list[Block]:
+        if self._needs_recycle and self._server is not None:
+            logger.info("正在段边界平滑重启 MinerU 服务以释放内存…")
+            self._server.stop(graceful=True)
+            self._server.start()
+            self._needs_recycle = False
+
         try:
-            self._run_client(job)
+            self._dispatch_segment(job)
         except OcrError as exc:
             if self._server is None or (self._server.running and exc.code is not ErrorCode.OCR_SERVER):
                 raise
             logger.warning("MinerU 服务异常（%s），重启后重试第 %d 段", exc, job.index)
             self._server.start()
-            self._run_client(job)
+            self._dispatch_segment(job)
+
+        if self._server is not None:
+            should_recycle, rss = self._server.needs_recycle()
+            self.last_rss_mb = rss
+            if should_recycle:
+                logger.info(
+                    "MinerU 服务内存占用 %s MB 已达回收阈值，将在下一段前平滑重启释放内存",
+                    rss,
+                )
+                self._needs_recycle = True
+
         content_list = find_content_list(job.output_dir)
         return load_blocks(
             content_list,
-            id_prefix=f"s{job.index:03d}",
+            id_prefix=job.key,
             page_offset=job.first_page,
             assets_dir=job.assets_dir,
-            asset_namespace=f"s{job.index:03d}",
+            asset_namespace=job.key,
         )
 
-    def _run_client(self, job: SegmentJob) -> None:
+    def _dispatch_segment(self, job: SegmentJob) -> None:
+        if self._use_direct_api:
+            self._run_http_client(job)
+        else:
+            self._run_cli_client(job)
+
+    def _segment_timeout(self, page_count: int) -> int:
+        if TIMEOUT_ENV in os.environ:
+            try:
+                return max(1, int(os.environ[TIMEOUT_ENV]))
+            except ValueError:
+                pass
+        return self.settings.task_timeout_seconds or max(3600, 300 * page_count)
+
+    def _run_http_client(self, job: SegmentJob) -> None:
+        assert self._server is not None
+        if job.output_dir.exists():
+            shutil.rmtree(job.output_dir)
+        job.output_dir.mkdir(parents=True)
+
+        timeout_seconds = self._segment_timeout(job.page_count)
+        base_url = self._server.url
+        data: dict[str, str] = {
+            "lang_list": self.settings.language,
+            "backend": self.settings.backend,
+            "parse_method": self.settings.method,
+            "formula_enable": "true" if self.settings.formula_enable else "false",
+            "table_enable": "true" if self.settings.table_enable else "false",
+            "image_analysis": "false",
+            "return_content_list": "true",
+            "return_images": "true",
+            "response_format_zip": "true",
+            "return_md": "true" if job.keep_ocr_output else "false",
+            "return_middle_json": "true" if job.keep_ocr_output else "false",
+            "return_model_output": "false",
+            "return_original_file": "false",
+        }
+
+        http_timeout = httpx.Timeout(connect=10.0, read=120.0, write=120.0, pool=10.0)
+        try:
+            with httpx.Client(timeout=http_timeout, trust_env=False) as client:
+                with job.pdf.open("rb") as pdf_stream:
+                    submit = client.post(
+                        f"{base_url}/tasks",
+                        data=data,
+                        files=[("files", (job.pdf.name, pdf_stream, "application/pdf"))],
+                    )
+                if submit.status_code in (502, 503, 504):
+                    raise OcrError("MinerU 服务不可用，通常与内存不足有关。", code=ErrorCode.OCR_SERVER)
+                if submit.status_code >= 400:
+                    raise OcrError(f"第 {job.index} 段提交 OCR 失败（HTTP {submit.status_code}）：{submit.text[:300]}")
+                submitted = _json_object(submit)
+                task_id = str(submitted.get("task_id") or "")
+                if not task_id:
+                    raise OcrError(f"第 {job.index} 段未收到 MinerU 任务 ID。")
+
+                status_url = urljoin(f"{base_url}/", str(submitted.get("status_url") or f"/tasks/{task_id}"))
+                result_url = urljoin(f"{base_url}/", str(submitted.get("result_url") or f"/tasks/{task_id}/result"))
+
+                deadline = time.monotonic() + timeout_seconds
+                while True:
+                    if not self._server.running:
+                        raise OcrError("MinerU 服务不可用，通常与内存不足有关。", code=ErrorCode.OCR_SERVER)
+                    status_resp = client.get(status_url)
+                    if status_resp.status_code in (502, 503, 504):
+                        raise OcrError("MinerU 服务不可用，通常与内存不足有关。", code=ErrorCode.OCR_SERVER)
+                    if status_resp.status_code >= 400:
+                        raise OcrError(
+                            f"第 {job.index} 段查询状态失败（HTTP {status_resp.status_code}）：{status_resp.text[:300]}"
+                        )
+                    payload = _json_object(status_resp)
+                    state = str(payload.get("status") or "")
+                    if state == "completed":
+                        break
+                    if state == "failed":
+                        detail = str(payload.get("error") or payload.get("message") or "未知错误")
+                        raise OcrError(f"第 {job.index} 段 OCR 失败：{detail}")
+                    if time.monotonic() >= deadline:
+                        raise OcrError(
+                            f"第 {job.index} 段 OCR 超时（{timeout_seconds} 秒）。",
+                            code=ErrorCode.OCR_TIMEOUT,
+                        )
+                    time.sleep(POLL_INTERVAL_SECONDS)
+
+                zip_path = job.output_dir / ".result.zip"
+                try:
+                    with client.stream("GET", result_url) as response:
+                        if response.status_code in (502, 503, 504):
+                            raise OcrError("MinerU 服务不可用，通常与内存不足有关。", code=ErrorCode.OCR_SERVER)
+                        if response.status_code >= 400:
+                            body = response.read().decode("utf-8", errors="replace")[:300]
+                            raise OcrError(f"第 {job.index} 段下载结果失败（HTTP {response.status_code}）：{body}")
+                        with zip_path.open("wb") as handle:
+                            for chunk in response.iter_bytes(chunk_size=1 << 20):
+                                handle.write(chunk)
+                    _extract_zip_safely(zip_path, job.output_dir)
+                finally:
+                    zip_path.unlink(missing_ok=True)
+        except httpx.TimeoutException as exc:
+            if not self._server.running:
+                raise OcrError("MinerU 服务不可用，通常与内存不足有关。", code=ErrorCode.OCR_SERVER) from exc
+            raise OcrError(f"第 {job.index} 段 OCR 通信超时：{exc}", code=ErrorCode.OCR_TIMEOUT) from exc
+        except httpx.HTTPError as exc:
+            raise OcrError(f"MinerU 服务连接中断（{exc}），通常与内存不足有关。", code=ErrorCode.OCR_SERVER) from exc
+
+    def _run_cli_client(self, job: SegmentJob) -> None:
         if job.output_dir.exists():
             shutil.rmtree(job.output_dir)
         job.output_dir.mkdir(parents=True)
@@ -207,12 +407,15 @@ class MinerUEngine:
             "-l",
             self.settings.language,
         ]
+        if not self.settings.formula_enable:
+            command += ["-f", "False"]
+        if not self.settings.table_enable:
+            command += ["-t", "False"]
         if self._server is not None:
             command += ["--api-url", self._server.url]
-        env = dict(self._env)
+        env = self.profile.server_env(self._env)
         if TIMEOUT_ENV not in os.environ:
-            timeout = self.settings.task_timeout_seconds or max(3600, 300 * job.page_count)
-            env[TIMEOUT_ENV] = str(timeout)
+            env[TIMEOUT_ENV] = str(self._segment_timeout(job.page_count))
 
         flags = {"timeout": False, "server": False}
 
@@ -223,7 +426,12 @@ class MinerUEngine:
                 flags["server"] = True
 
         result = run_streaming(
-            command, env=env, logger=logging.getLogger("scribeflow.mineru"), prefix="MinerU", on_line=classify
+            command,
+            env=env,
+            logger=logging.getLogger("scribeflow.mineru"),
+            prefix="MinerU",
+            on_line=classify,
+            niceness=self.profile.niceness,
         )
         if result.returncode == 0:
             return
@@ -233,6 +441,16 @@ class MinerUEngine:
             raise OcrError("MinerU 服务不可用，通常与内存不足有关。", code=ErrorCode.OCR_SERVER)
         detail = result.tail[-1] if result.tail else "无输出"
         raise OcrError(f"第 {job.index} 段 OCR 失败（退出码 {result.returncode}）：{detail}")
+
+
+def _json_object(response: httpx.Response) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise OcrError(f"MinerU 返回了无效 JSON：{exc}") from exc
+    if not isinstance(payload, dict):
+        raise OcrError("MinerU 返回的响应格式异常（应为 JSON 对象）。")
+    return payload
 
 
 def _model_cache_hint(model_source: str) -> str:

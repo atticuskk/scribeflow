@@ -1,4 +1,4 @@
-"""可选的 AI 清洗：把内容块发给 OpenAI 兼容接口，只接收块级操作。"""
+"""可选的 AI 清洗：把内容块分组并发发给 OpenAI 兼容接口，只接收块级操作，支持缓存与连通性测试。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Iterator, Sequence
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -44,6 +47,7 @@ class AiSettings:
     max_retries: int = 3
     chunk_chars: int = 12000
     chunk_blocks: int = 80
+    max_concurrency: int = 4
 
     def __repr__(self) -> str:  # 避免密钥出现在日志或异常信息里
         return f"AiSettings(model={self.model!r}, base_url={redact_url(self.base_url)!r})"
@@ -68,11 +72,15 @@ class Completion(Protocol):
     def __call__(self, messages: list[dict[str, str]], *, json_mode: bool) -> str: ...
 
 
+ProgressCallback = Callable[[int, int], None]
+
+
 class JsonCache:
-    """按请求内容哈希缓存 AI 响应，续跑或重新生成时不重复请求。"""
+    """按请求内容哈希缓存 AI 响应（线程安全），续跑或重新生成时不重复请求。"""
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._lock = threading.Lock()
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             self._data: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
@@ -80,14 +88,16 @@ class JsonCache:
             self._data = {}
 
     def get(self, key: str) -> Any:
-        return self._data.get(key)
+        with self._lock:
+            return self._data.get(key)
 
     def set(self, key: str, value: Any) -> None:
-        self._data[key] = value
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(self.path)
+        with self._lock:
+            self._data[key] = value
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(self.path)
 
 
 def openai_completion(settings: AiSettings) -> Completion:
@@ -101,12 +111,15 @@ def openai_completion(settings: AiSettings) -> Completion:
         max_retries=settings.max_retries,
     )
     json_supported = True
+    mode_lock = threading.Lock()
 
     def complete(messages: list[dict[str, str]], *, json_mode: bool) -> str:
         nonlocal json_supported
         typed = cast("list[ChatCompletionMessageParam]", messages)
         try:
-            if json_mode and json_supported:
+            with mode_lock:
+                use_json = json_mode and json_supported
+            if use_json:
                 try:
                     response = client.chat.completions.create(
                         model=settings.model,
@@ -116,7 +129,8 @@ def openai_completion(settings: AiSettings) -> Completion:
                     )
                     return response.choices[0].message.content or ""
                 except BadRequestError as exc:
-                    json_supported = False
+                    with mode_lock:
+                        json_supported = False
                     logger.warning("AI 服务不支持 JSON 模式，改用兼容模式：%s", exc)
             response = client.chat.completions.create(
                 model=settings.model,
@@ -130,8 +144,117 @@ def openai_completion(settings: AiSettings) -> Completion:
     return complete
 
 
+def test_connection(
+    settings: AiSettings,
+    *,
+    completion: Completion | None = None,
+) -> dict[str, Any]:
+    """测试 OpenAI 兼容 AI 配置的连通性，返回结构化诊断信息（绝不泄露密钥）。"""
+
+    started = time.monotonic()
+    messages = [
+        {"role": "system", "content": "你是一个连通性检测助手，仅返回 JSON 对象。"},
+        {"role": "user", "content": '请仅返回 {"ok": true}'},
+    ]
+
+    if completion is not None:
+        try:
+            content = completion(messages, json_mode=True)
+            latency_ms = round((time.monotonic() - started) * 1000)
+            return {
+                "ok": True,
+                "model": settings.model,
+                "base_url": redact_url(settings.base_url) or "",
+                "latency_ms": latency_ms,
+                "json_mode_supported": True,
+                "reply_preview": content.strip()[:80],
+            }
+        except Exception as exc:
+            latency_ms = round((time.monotonic() - started) * 1000)
+            return {
+                "ok": False,
+                "model": settings.model,
+                "base_url": redact_url(settings.base_url) or "",
+                "latency_ms": latency_ms,
+                "error": str(exc),
+            }
+
+    from openai import (
+        APIConnectionError,
+        APITimeoutError,
+        AuthenticationError,
+        BadRequestError,
+        NotFoundError,
+        OpenAI,
+        OpenAIError,
+        PermissionDeniedError,
+        RateLimitError,
+    )
+    from openai.types.chat import ChatCompletionMessageParam
+
+    client = OpenAI(
+        api_key=settings.api_key,
+        base_url=settings.base_url,
+        timeout=min(settings.timeout_seconds, 20.0),
+        max_retries=0,
+    )
+    typed = cast("list[ChatCompletionMessageParam]", messages)
+    json_mode_supported = True
+    try:
+        try:
+            response = client.chat.completions.create(
+                model=settings.model,
+                messages=typed,
+                temperature=0,
+                response_format={"type": "json_object"},
+            )
+            content = response.choices[0].message.content or ""
+        except BadRequestError:
+            json_mode_supported = False
+            response = client.chat.completions.create(
+                model=settings.model,
+                messages=typed,
+                temperature=0,
+            )
+            content = response.choices[0].message.content or ""
+        latency_ms = round((time.monotonic() - started) * 1000)
+        return {
+            "ok": True,
+            "model": settings.model,
+            "base_url": redact_url(settings.base_url) or "",
+            "latency_ms": latency_ms,
+            "json_mode_supported": json_mode_supported,
+            "reply_preview": content.strip()[:80],
+        }
+    except AuthenticationError:
+        reason = "API 密钥无效或已过期（401），请检查密钥是否正确。"
+    except PermissionDeniedError:
+        reason = "当前账号无权访问该模型或账户权限受限（403）。"
+    except NotFoundError:
+        reason = "找不到指定模型或接口路径（404），请检查模型名称与 Base URL。"
+    except RateLimitError:
+        reason = "请求受限或账户余额不足（429），请检查配额后重试。"
+    except APITimeoutError:
+        reason = "连接超时，请检查网络或代理设置。"
+    except APIConnectionError:
+        reason = "无法连接到接口地址，请检查 Base URL 是否正确以及网络是否畅通。"
+    except OpenAIError as exc:
+        reason = f"接口返回错误：{exc}"
+    except Exception as exc:
+        reason = f"测试失败：{exc}"
+
+    latency_ms = round((time.monotonic() - started) * 1000)
+    return {
+        "ok": False,
+        "model": settings.model,
+        "base_url": redact_url(settings.base_url) or "",
+        "latency_ms": latency_ms,
+        "error": reason,
+    }
+
+
 class AiPlanner:
-    """把块分组发给模型，返回块级操作。它和确定性规则遵守同一个 Rule 协议。"""
+    """把块分组并发发给模型，返回块级操作。它和确定性规则遵守同一个 Rule 协议。"""
 
     name = "ai"
 
@@ -141,18 +264,60 @@ class AiPlanner:
         *,
         completion: Completion | None = None,
         cache: JsonCache | None = None,
+        on_progress: ProgressCallback | None = None,
+        cache_only: bool = False,
     ) -> None:
         self.settings = settings
         self._completion = completion
         self._cache = cache
+        self._on_progress = on_progress
+        self._cache_only = cache_only
 
     def propose(self, blocks: Sequence[Block]) -> list[Operation]:
         chunks = list(self._chunks(blocks))
-        operations: list[Operation] = []
-        for index, chunk in enumerate(chunks, start=1):
-            logger.info("AI 清洗第 %d/%d 组（%d 个块）", index, len(chunks), len(chunk))
-            operations.extend(parse_operations(self._request(chunk)))
-        return operations
+        total = len(chunks)
+        if total == 0:
+            return []
+        if self._on_progress is not None:
+            self._on_progress(0, total)
+
+        concurrency = max(1, self.settings.max_concurrency)
+        if concurrency == 1 or total == 1 or self._cache_only:
+            operations: list[Operation] = []
+            for index, chunk in enumerate(chunks, start=1):
+                logger.info("AI 清洗第 %d/%d 组（%d 个块）", index, total, len(chunk))
+                content = self._request(chunk)
+                if content is not None:
+                    operations.extend(parse_operations(content))
+                if self._on_progress is not None:
+                    self._on_progress(index, total)
+            return operations
+
+        # 提前初始化客户端，避免多线程并发懒初始化竞态
+        if self._completion is None:
+            self._completion = openai_completion(self.settings)
+
+        ordered_ops: list[list[Operation]] = [[] for _ in range(total)]
+        done = 0
+        progress_lock = threading.Lock()
+
+        def process(idx: int, chunk: list[Block]) -> tuple[int, list[Operation]]:
+            logger.info("AI 清洗第 %d/%d 组（%d 个块）", idx + 1, total, len(chunk))
+            content = self._request(chunk)
+            return idx, parse_operations(content) if content is not None else []
+
+        with ThreadPoolExecutor(max_workers=min(concurrency, total)) as pool:
+            futures = [pool.submit(process, idx, chunk) for idx, chunk in enumerate(chunks)]
+            for future in as_completed(futures):
+                idx, ops = future.result()
+                ordered_ops[idx] = ops
+                with progress_lock:
+                    done += 1
+                    current = done
+                if self._on_progress is not None:
+                    self._on_progress(current, total)
+
+        return [op for group in ordered_ops for op in group]
 
     def _chunks(self, blocks: Sequence[Block]) -> Iterator[list[Block]]:
         chunk: list[Block] = []
@@ -167,7 +332,7 @@ class AiPlanner:
         if chunk:
             yield chunk
 
-    def _request(self, chunk: Sequence[Block]) -> str:
+    def _request(self, chunk: Sequence[Block]) -> str | None:
         payload = json.dumps(
             {
                 "blocks": [
@@ -190,6 +355,8 @@ class AiPlanner:
             cached = self._cache.get(key)
             if isinstance(cached, str):
                 return cached
+        if self._cache_only:
+            return None
         if self._completion is None:
             self._completion = openai_completion(self.settings)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": payload}]

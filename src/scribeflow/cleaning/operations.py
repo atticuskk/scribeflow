@@ -19,6 +19,7 @@ from scribeflow.domain import Block, Kind
 class Origin(StrEnum):
     RULE = "rule"
     AI = "ai"
+    USER = "user"
 
 
 @dataclass(frozen=True, slots=True)

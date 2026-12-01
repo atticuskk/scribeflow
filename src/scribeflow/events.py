@@ -56,6 +56,16 @@ class SegmentProgress:
     start_page: int
     end_page: int
     state: SegmentState
+    seconds: float | None = None
+    rss_mb: int | None = None
+    eta_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AiProgress:
+    name: ClassVar[str] = "ai_progress"
+    done: int
+    total: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,11 +95,16 @@ class Failed:
     log: str | None = None
 
 
-Event = Started | StageChanged | SegmentProgress | Diagnostics | Completed | Failed
+Event = Started | StageChanged | SegmentProgress | AiProgress | Diagnostics | Completed | Failed
 
 
 def to_json(event: Event) -> dict[str, Any]:
-    return {"event": event.name, **asdict(event)}
+    raw = asdict(event)
+    if isinstance(event, SegmentProgress):
+        for optional_key in ("seconds", "rss_mb", "eta_seconds"):
+            if raw.get(optional_key) is None:
+                raw.pop(optional_key, None)
+    return {"event": event.name, **raw}
 
 
 class EventSink(Protocol):

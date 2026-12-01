@@ -6,6 +6,7 @@ public enum BackendEvent: Equatable, Sendable {
     case started(Started)
     case stage(PipelineStage, message: String)
     case segment(SegmentProgress)
+    case aiProgress(AIProgress)
     case diagnostics(section: String, values: [String: String])
     case completed(Completed)
     case failed(Failure)
@@ -27,6 +28,15 @@ public struct Started: Codable, Equatable, Sendable {
     public var resumed: Bool
     public var version: Int
 
+    public init(input: String, output: String, pageCount: Int, segmentCount: Int, resumed: Bool, version: Int) {
+        self.input = input
+        self.output = output
+        self.pageCount = pageCount
+        self.segmentCount = segmentCount
+        self.resumed = resumed
+        self.version = version
+    }
+
     enum CodingKeys: String, CodingKey {
         case input, output, resumed, version
         case pageCount = "page_count"
@@ -40,19 +50,46 @@ public struct SegmentProgress: Codable, Equatable, Sendable {
     public var startPage: Int
     public var endPage: Int
     public var state: SegmentState
+    public var seconds: Double?
+    public var rssMB: Int?
+    public var etaSeconds: Double?
 
-    public init(index: Int, count: Int, startPage: Int, endPage: Int, state: SegmentState) {
+    public init(
+        index: Int,
+        count: Int,
+        startPage: Int,
+        endPage: Int,
+        state: SegmentState,
+        seconds: Double? = nil,
+        rssMB: Int? = nil,
+        etaSeconds: Double? = nil
+    ) {
         self.index = index
         self.count = count
         self.startPage = startPage
         self.endPage = endPage
         self.state = state
+        self.seconds = seconds
+        self.rssMB = rssMB
+        self.etaSeconds = etaSeconds
     }
 
     enum CodingKeys: String, CodingKey {
-        case index, count, state
+        case index, count, state, seconds
         case startPage = "start_page"
         case endPage = "end_page"
+        case rssMB = "rss_mb"
+        case etaSeconds = "eta_seconds"
+    }
+}
+
+public struct AIProgress: Codable, Equatable, Sendable {
+    public var done: Int
+    public var total: Int
+
+    public init(done: Int, total: Int) {
+        self.done = done
+        self.total = total
     }
 }
 
@@ -134,6 +171,8 @@ extension BackendEvent: Decodable {
             )
         case "segment":
             self = .segment(try SegmentProgress(from: decoder))
+        case "ai_progress":
+            self = .aiProgress(try AIProgress(from: decoder))
         case "diagnostics":
             self = .diagnostics(
                 section: try keys.decode(String.self, forKey: .section),

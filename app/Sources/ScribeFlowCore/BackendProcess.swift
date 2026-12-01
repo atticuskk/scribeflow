@@ -91,8 +91,104 @@ public final class BackendProcess: @unchecked Sendable {
     }
 }
 
+public enum BackendQueryError: LocalizedError, Sendable {
+    case failed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .failed(message): return message
+        }
+    }
+}
+
+private struct UtilityErrorEnvelope: Decodable {
+    let error: String?
+}
+
+/// 执行短耗时 JSON 查询命令（`inspect` / `preview` / `test-ai`），全程在后台线程运行，不阻塞主线程。
+public enum BackendQuery {
+    public static func runJSON<T: Decodable & Sendable>(
+        _ command: BackendCommand,
+        runtime: BackendRuntime,
+        as type: T.Type,
+        allowNonZeroExit: Bool = false
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = runtime.python
+                process.arguments = command.arguments
+                process.environment = runtime.environment.merging(command.environment) { _, new in new }
+                let stdout = Pipe()
+                let stderr = Pipe()
+                process.standardOutput = stdout
+                process.standardError = stderr
+                process.standardInput = FileHandle.nullDevice
+
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+
+                // 并发读尽两个管道避免阻塞
+                let group = DispatchGroup()
+                let outBox = DataBox()
+                let errBox = DataBox()
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    outBox.data = stdout.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    errBox.data = stderr.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                process.waitUntilExit()
+                group.wait()
+
+                let outData = outBox.data
+                let errText = String(decoding: errBox.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if process.terminationStatus != 0, !allowNonZeroExit {
+                    if let envelope = try? JSONDecoder().decode(UtilityErrorEnvelope.self, from: outData),
+                       let message = envelope.error, !message.isEmpty {
+                        continuation.resume(throwing: BackendQueryError.failed(message))
+                    } else if !errText.isEmpty {
+                        continuation.resume(throwing: BackendQueryError.failed(errText))
+                    } else {
+                        continuation.resume(throwing: BackendQueryError.failed("后端查询失败（退出码 \(process.terminationStatus)）。"))
+                    }
+                    return
+                }
+
+                do {
+                    let decoded = try JSONDecoder().decode(T.self, from: outData)
+                    continuation.resume(returning: decoded)
+                } catch {
+                    if let envelope = try? JSONDecoder().decode(UtilityErrorEnvelope.self, from: outData),
+                       let message = envelope.error, !message.isEmpty {
+                        continuation.resume(throwing: BackendQueryError.failed(message))
+                    } else {
+                        let snippet = String(decoding: outData.prefix(200), as: UTF8.self)
+                        continuation.resume(
+                            throwing: BackendQueryError.failed("解析后端响应失败：\(snippet.isEmpty ? errText : snippet)")
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 只在串行队列上访问的行缓冲。
 private final class BufferBox: @unchecked Sendable {
     var value = LineBuffer()
     var finished = false
+}
+
+private final class DataBox: @unchecked Sendable {
+    var data = Data()
 }

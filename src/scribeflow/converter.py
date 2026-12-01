@@ -1,6 +1,6 @@
 """转换流程编排。
 
-``convert``：PDF → 分段 OCR（可续跑）→ 统一块 → 清洗 → 渲染 → 原子发布。
+``convert``：PDF → 分段 OCR（资源治理、按页灵活续跑）→ 统一块 → 清洗 → 渲染 → 原子发布。
 ``reprocess``：直接复用已发布结果中的 OCR 块，重新清洗和渲染，不再调用 OCR。
 
 发布后的输出目录::
@@ -19,7 +19,7 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -27,12 +27,13 @@ from typing import Any
 
 from scribeflow import __version__, pdf
 from scribeflow.cleaning.ai import AiPlanner, AiSettings, JsonCache, redact_url
-from scribeflow.cleaning.operations import Audit
+from scribeflow.cleaning.operations import Audit, Operation, Origin, SetLevel
 from scribeflow.cleaning.pipeline import run_rules
 from scribeflow.cleaning.rules import default_rules
 from scribeflow.domain import Block
 from scribeflow.errors import Cancelled, ErrorCode, InvalidInput, OcrError, ScribeflowError
 from scribeflow.events import (
+    AiProgress,
     Completed,
     Diagnostics,
     EventSink,
@@ -46,6 +47,7 @@ from scribeflow.events import (
 )
 from scribeflow.logs import log_to_file
 from scribeflow.ocr.engine import OcrEngine, OcrSettings, SegmentJob
+from scribeflow.ocr.profile import build_profile
 from scribeflow.render import render_markdown
 from scribeflow.structure import Chapter, choose_chapter_level, split_chapters
 from scribeflow.workspace import JobState, Workspace, now, plan_segments, read_blocks, write_blocks
@@ -56,11 +58,28 @@ META = ".scribeflow"
 MANIFEST_SCHEMA = 1
 
 
+class UserHeadingOverridesRule:
+    """用户从章节工作台提交的标题层级覆盖，走统一校验与审计通道，绝不改写正文。"""
+
+    name = "user_overrides"
+
+    def __init__(self, overrides: Mapping[str, int]) -> None:
+        self._overrides = dict(overrides)
+
+    def propose(self, blocks: Sequence[Block]) -> list[Operation]:
+        del blocks
+        return [
+            SetLevel(block_id, level, "用户手动调整标题层级", Origin.USER)
+            for block_id, level in self._overrides.items()
+        ]
+
+
 @dataclass(frozen=True, slots=True)
 class CleaningSettings:
     chapter_level: int | None = None
     cross_page_merge: bool = True
     ai: AiSettings | None = None
+    heading_overrides: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,10 +88,11 @@ class ConvertRequest:
     output_dir: Path
     ocr: OcrSettings = field(default_factory=OcrSettings)
     cleaning: CleaningSettings = field(default_factory=CleaningSettings)
-    segment_pages: int = 16
+    segment_pages: int | None = None
+    page_range: str | None = None
     overwrite: bool = False
     fresh: bool = False
-    keep_ocr_output: bool = True
+    keep_ocr_output: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +114,57 @@ def _default_engine(settings: OcrSettings) -> OcrEngine:
     return MinerUEngine(settings)
 
 
+def resolve_segment_pages(request: ConvertRequest) -> int:
+    if request.segment_pages is not None:
+        return request.segment_pages
+    return build_profile(request.ocr.performance_mode).segment_pages
+
+
+def run_cleaning_pipeline(
+    raw_blocks: Sequence[Block],
+    cleaning: CleaningSettings,
+    *,
+    ai_cache: Path,
+    sink: EventSink | None = None,
+    cache_only_ai: bool = False,
+) -> tuple[list[Block], Audit]:
+    """执行确定性规则、可选 AI 规划与用户标题覆盖，返回清洗后的块与完整审计。"""
+
+    audit = Audit()
+    if sink is not None:
+        sink.emit(StageChanged(Stage.CLEAN, "正在清洗页眉、页码和断行"))
+    blocks = run_rules(raw_blocks, default_rules(cross_page_merge=cleaning.cross_page_merge), audit)
+    logger.info("清洗：%d 个块 → %d 个块", len(raw_blocks), len(blocks))
+
+    if cleaning.ai is not None:
+        if sink is not None and not cache_only_ai:
+            sink.emit(StageChanged(Stage.AI, "正在使用 AI 清洗格式"))
+            sink.emit(
+                Diagnostics(
+                    "ai",
+                    {
+                        "模型": cleaning.ai.model,
+                        "接口": redact_url(cleaning.ai.base_url) or "OpenAI 默认接口",
+                        "并发": str(cleaning.ai.max_concurrency),
+                        "temperature": "0",
+                    },
+                )
+            )
+        on_progress = (lambda done, total: sink.emit(AiProgress(done, total))) if (sink and not cache_only_ai) else None
+        planner = AiPlanner(
+            cleaning.ai,
+            cache=JsonCache(ai_cache),
+            on_progress=on_progress,
+            cache_only=cache_only_ai,
+        )
+        blocks = run_rules(blocks, [planner], audit)
+
+    if cleaning.heading_overrides:
+        blocks = run_rules(blocks, [UserHeadingOverridesRule(cleaning.heading_overrides)], audit)
+
+    return blocks, audit
+
+
 def convert(
     request: ConvertRequest,
     sink: EventSink | None = None,
@@ -108,43 +179,71 @@ def convert(
         sink.emit(StageChanged(Stage.PREPARE, "正在检查 PDF"))
         source = _validate_input(request.input_pdf)
         _check_output_target(output, request.overwrite)
-        page_count = pdf.page_count(source)
+        total_pages = pdf.page_count(source)
+        start_page, end_page = pdf.parse_page_range(request.page_range, total_pages)
+        segment_pages = resolve_segment_pages(request)
         wanted = JobState(
             input_path=str(source),
             input_sha256=pdf.sha256(source),
-            page_count=page_count,
-            segment_pages=request.segment_pages,
+            page_count=total_pages,
+            start_page=start_page,
+            end_page=end_page,
+            segment_pages=segment_pages,
             ocr=request.ocr.fingerprint(),
-            segments=plan_segments(page_count, request.segment_pages),
+            segments=plan_segments(total_pages, segment_pages, start_page=start_page, end_page=end_page),
         )
         job, resumed = workspace.open(wanted, fresh=request.fresh)
         with log_to_file(workspace.log_file):
             try:
+                range_label = (
+                    f"第 {start_page + 1}–{end_page} 页 / 共 {total_pages} 页"
+                    if (start_page > 0 or end_page < total_pages)
+                    else f"{total_pages} 页"
+                )
                 logger.info(
-                    "ScribeFlow %s：%s → %s（%d 页，每段 %d 页，%s）",
+                    "ScribeFlow %s：%s → %s（%s，每段 %d 页，档位 %s，%s）",
                     __version__,
                     source,
                     output,
-                    page_count,
-                    request.segment_pages,
+                    range_label,
+                    segment_pages,
+                    request.ocr.performance_mode.value,
                     "续跑" if resumed else "新任务",
                 )
-                sink.emit(Started(str(source), str(output), page_count, len(job.segments), resumed))
-                _run_ocr(source, workspace, job, request.ocr, sink, engine_factory)
+                sink.emit(Started(str(source), str(output), job.target_page_count, len(job.segments), resumed))
+                _run_ocr(
+                    source,
+                    workspace,
+                    job,
+                    request.ocr,
+                    sink,
+                    engine_factory,
+                    keep_ocr_output=request.keep_ocr_output,
+                )
                 blocks = workspace.read_all_blocks(job)
+                source_info: dict[str, Any] = {
+                    "path": str(source),
+                    "sha256": job.input_sha256,
+                    "page_count": total_pages,
+                }
+                if start_page > 0 or end_page < total_pages:
+                    source_info["page_range"] = f"{start_page + 1}-{end_page}"
+                    source_info["start_page"] = start_page
+                    source_info["end_page"] = end_page
                 context = {
-                    "source": {"path": str(source), "sha256": job.input_sha256, "page_count": page_count},
+                    "source": source_info,
                     "ocr": {
                         "engine": "mineru",
                         **request.ocr.fingerprint(),
                         "model_source": request.ocr.model_source,
-                        "segment_pages": request.segment_pages,
+                        "performance_mode": request.ocr.performance_mode.value,
+                        "segment_pages": segment_pages,
                     },
                 }
                 staging = _new_staging(output)
                 try:
                     _link_tree(workspace.assets_dir, staging / "assets")
-                    if request.keep_ocr_output:
+                    if request.keep_ocr_output and workspace.ocr_dir.is_dir():
                         _link_tree(workspace.ocr_dir, staging / META / "ocr")
                     if workspace.ai_cache_file.exists():
                         _link_file(workspace.ai_cache_file, staging / META / "ai-cache.json")
@@ -159,6 +258,7 @@ def convert(
                         log_source=workspace.log_file,
                         log_kind="convert",
                         ai_cache=workspace.ai_cache_file,
+                        page_bounds=(start_page, end_page),
                     )
                 finally:
                     shutil.rmtree(staging, ignore_errors=True)
@@ -197,7 +297,11 @@ def reprocess(
             raise InvalidInput(f"不是 ScribeFlow 生成的输出目录，或缺少 OCR 块记录：{output}")
         previous = json.loads(manifest_path.read_text(encoding="utf-8"))
         blocks = read_blocks(blocks_path)
-        sink.emit(Started(str(previous["source"]["path"]), str(output), int(previous["source"]["page_count"]), 0, True))
+        source_meta = previous["source"]
+        total_pages = int(source_meta["page_count"])
+        start_page = int(source_meta.get("start_page", 0))
+        end_page = int(source_meta.get("end_page", total_pages))
+        sink.emit(Started(str(source_meta["path"]), str(output), end_page - start_page, 0, True))
         staging = _new_staging(output)
         try:
             _link_tree(output / "assets", staging / "assets")
@@ -207,7 +311,7 @@ def reprocess(
                     _link_tree(source, staging / META / name)
                 elif source.is_file():
                     _link_file(source, staging / META / name)
-            context = {"source": previous["source"], "ocr": previous["ocr"]}
+            context = {"source": source_meta, "ocr": previous["ocr"]}
             log_path = staging / META / "logs" / f"{_stamp()}-reprocess.log"
             with log_to_file(log_path):
                 logger.info("ScribeFlow %s：重新生成 %s", __version__, output)
@@ -224,6 +328,7 @@ def reprocess(
                         log_kind="reprocess",
                         ai_cache=staging / META / "ai-cache.json",
                         log_path=log_path,
+                        page_bounds=(start_page, end_page),
                     )
                 except BaseException as exc:
                     _log_failure(exc)
@@ -240,6 +345,14 @@ def reprocess(
         raise error from exc
 
 
+def _engine_memory_mb(engine: OcrEngine) -> int | None:
+    probe_fn = getattr(engine, "memory_mb", None)
+    if callable(probe_fn):
+        value = probe_fn()
+        return value if isinstance(value, int) else None
+    return None
+
+
 def _run_ocr(
     source: Path,
     workspace: Workspace,
@@ -247,6 +360,8 @@ def _run_ocr(
     settings: OcrSettings,
     sink: EventSink,
     engine_factory: EngineFactory,
+    *,
+    keep_ocr_output: bool = False,
 ) -> None:
     count = len(job.segments)
     for segment in job.segments:
@@ -256,33 +371,63 @@ def _run_ocr(
     if not pending:
         return
     sink.emit(StageChanged(Stage.OCR, "正在启动 OCR 引擎"))
-    with engine_factory(settings) as engine:
+    run_pages = 0
+    run_seconds = 0.0
+    remaining_pages = sum(segment.page_count for segment in pending)
+
+    with pdf.PdfSession(source) as pdf_session, engine_factory(settings) as engine:
         sink.emit(Diagnostics("ocr", engine.diagnostics()))
         for segment in pending:
             sink.emit(SegmentProgress(segment.index, count, segment.start + 1, segment.end, SegmentState.RUNNING))
             logger.info("第 %d/%d 段：第 %d–%d 页", segment.index, count, segment.start + 1, segment.end)
             started = time.monotonic()
             segment_pdf = workspace.segment_pdf(segment)
-            pdf.write_pages(source, segment_pdf, segment.start, segment.end)
+            pdf_session.write_pages(segment_pdf, segment.start, segment.end)
+            segment_ocr_dir = workspace.segment_ocr_dir(segment)
             blocks = engine.recognize(
                 SegmentJob(
                     index=segment.index,
                     pdf=segment_pdf,
                     first_page=segment.start,
                     page_count=segment.page_count,
-                    output_dir=workspace.segment_ocr_dir(segment),
+                    output_dir=segment_ocr_dir,
                     assets_dir=workspace.assets_dir,
+                    keep_ocr_output=keep_ocr_output,
+                    storage_key=segment.key,
                 )
             )
             outside = sorted({b.page + 1 for b in blocks if not segment.start <= b.page < segment.end})
             if outside:
                 raise OcrError(f"第 {segment.index} 段返回了超出范围的页码：{outside[:8]}")
             workspace.write_segment_blocks(segment, blocks)
+            elapsed = round(time.monotonic() - started, 1)
             segment.done, segment.blocks = True, len(blocks)
-            segment.seconds = round(time.monotonic() - started, 1)
+            segment.seconds = elapsed
             workspace.save(job)
             segment_pdf.unlink(missing_ok=True)
-            sink.emit(SegmentProgress(segment.index, count, segment.start + 1, segment.end, SegmentState.DONE))
+            if not keep_ocr_output:
+                shutil.rmtree(segment_ocr_dir, ignore_errors=True)
+
+            run_pages += segment.page_count
+            run_seconds += max(elapsed, 0.05)
+            remaining_pages -= segment.page_count
+            eta = (
+                round((run_seconds / run_pages) * remaining_pages, 1)
+                if (remaining_pages > 0 and run_pages > 0)
+                else 0.0
+            )
+            sink.emit(
+                SegmentProgress(
+                    segment.index,
+                    count,
+                    segment.start + 1,
+                    segment.end,
+                    SegmentState.DONE,
+                    seconds=elapsed,
+                    rss_mb=_engine_memory_mb(engine),
+                    eta_seconds=eta,
+                )
+            )
 
 
 def _build_and_publish(
@@ -298,30 +443,14 @@ def _build_and_publish(
     log_kind: str,
     ai_cache: Path,
     log_path: Path | None = None,
+    page_bounds: tuple[int, int] | None = None,
 ) -> ConversionResult:
     meta = staging / META
     meta.mkdir(parents=True, exist_ok=True)
-    audit = Audit()
 
-    sink.emit(StageChanged(Stage.CLEAN, "正在清洗页眉、页码和断行"))
-    blocks = run_rules(raw_blocks, default_rules(cross_page_merge=cleaning.cross_page_merge), audit)
-    logger.info("清洗：%d 个块 → %d 个块", len(raw_blocks), len(blocks))
-    if cleaning.ai is not None:
-        sink.emit(StageChanged(Stage.AI, "正在使用 AI 清洗格式"))
-        sink.emit(
-            Diagnostics(
-                "ai",
-                {
-                    "模型": cleaning.ai.model,
-                    "接口": redact_url(cleaning.ai.base_url) or "OpenAI 默认接口",
-                    "temperature": "0",
-                },
-            )
-        )
-        planner = AiPlanner(cleaning.ai, cache=JsonCache(ai_cache))
-        blocks = run_rules(blocks, [planner], audit)
-        if ai_cache.exists() and ai_cache.parent != meta:
-            _link_file(ai_cache, meta / "ai-cache.json", replace=True)
+    blocks, audit = run_cleaning_pipeline(raw_blocks, cleaning, ai_cache=ai_cache, sink=sink)
+    if cleaning.ai is not None and ai_cache.exists() and ai_cache.parent != meta:
+        _link_file(ai_cache, meta / "ai-cache.json", replace=True)
 
     sink.emit(StageChanged(Stage.RENDER, "正在生成 Markdown"))
     (staging / "document.md").write_text(render_markdown(blocks, assets_prefix="assets"), encoding="utf-8")
@@ -334,7 +463,8 @@ def _build_and_publish(
             render_markdown(chapter.blocks, assets_prefix="../assets"), encoding="utf-8"
         )
 
-    warnings = _empty_page_warning(raw_blocks, int(context["source"]["page_count"]))
+    start_page, end_page = page_bounds or (0, int(context["source"]["page_count"]))
+    warnings = _empty_page_warning(raw_blocks, start_page=start_page, end_page=end_page)
     write_blocks(meta / "blocks.jsonl", raw_blocks)
     (meta / "audit.json").write_text(json.dumps(audit.to_json(), ensure_ascii=False, indent=2), encoding="utf-8")
     manifest = _manifest(context, cleaning, level, chapters, raw_blocks, blocks, audit, warnings)
@@ -368,17 +498,20 @@ def _manifest(
     audit: Audit,
     warnings: list[str],
 ) -> dict[str, Any]:
+    cleaning_meta: dict[str, Any] = {
+        "cross_page_merge": cleaning.cross_page_merge,
+        "chapter_level": level,
+        "chapter_level_requested": cleaning.chapter_level,
+        "ai": {"model": cleaning.ai.model, "base_url": redact_url(cleaning.ai.base_url)} if cleaning.ai else None,
+    }
+    if cleaning.heading_overrides:
+        cleaning_meta["heading_overrides"] = dict(cleaning.heading_overrides)
     return {
         "schema": MANIFEST_SCHEMA,
         "generator": f"scribeflow {__version__}",
         "created_at": now(),
         **context,
-        "cleaning": {
-            "cross_page_merge": cleaning.cross_page_merge,
-            "chapter_level": level,
-            "chapter_level_requested": cleaning.chapter_level,
-            "ai": {"model": cleaning.ai.model, "base_url": redact_url(cleaning.ai.base_url)} if cleaning.ai else None,
-        },
+        "cleaning": cleaning_meta,
         "document": "document.md",
         "chapters": [{"index": c.index, "title": c.title, "file": f"chapters/{c.filename}"} for c in chapters],
         "stats": {
@@ -393,9 +526,9 @@ def _manifest(
     }
 
 
-def _empty_page_warning(blocks: list[Block], page_count: int) -> list[str]:
+def _empty_page_warning(blocks: list[Block], *, start_page: int = 0, end_page: int) -> list[str]:
     seen = {block.page for block in blocks}
-    empty = [page + 1 for page in range(page_count) if page not in seen]
+    empty = [page + 1 for page in range(start_page, end_page) if page not in seen]
     if not empty:
         return []
     shown = "、".join(str(page) for page in empty[:20]) + ("……" if len(empty) > 20 else "")
@@ -411,7 +544,7 @@ def _validate_input(path: Path) -> Path:
     return source
 
 
-def _is_generated_output(path: Path) -> bool:
+def is_generated_output(path: Path) -> bool:
     return (path / META / "manifest.json").is_file() or (
         (path / "manifest.json").is_file() and (path / "document.md").is_file()  # 0.1.x 旧版输出
     )
@@ -422,7 +555,7 @@ def _check_output_target(output: Path, overwrite: bool) -> None:
         return
     if not overwrite:
         raise ScribeflowError(f"输出目录已存在：{output}", code=ErrorCode.OUTPUT_EXISTS)
-    if not output.is_dir() or not _is_generated_output(output):
+    if not output.is_dir() or not is_generated_output(output):
         raise ScribeflowError(f"拒绝覆盖不是由 ScribeFlow 生成的目录：{output}", code=ErrorCode.OUTPUT_EXISTS)
 
 

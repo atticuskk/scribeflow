@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from scribeflow.events import (
+    AiProgress,
     Completed,
     Diagnostics,
     Event,
@@ -28,7 +29,8 @@ EVENTS: list[Event] = [
     SegmentProgress(1, 30, 1, 16, SegmentState.SKIPPED),
     Diagnostics("ocr", {"引擎": "MinerU", "服务": "http://127.0.0.1:50123"}),
     SegmentProgress(2, 30, 17, 32, SegmentState.RUNNING),
-    SegmentProgress(2, 30, 17, 32, SegmentState.DONE),
+    SegmentProgress(2, 30, 17, 32, SegmentState.DONE, seconds=18.5, rss_mb=3420, eta_seconds=518.0),
+    AiProgress(3, 10),
     Completed(
         "/书/民法-Markdown",
         "/书/民法-Markdown/document.md",

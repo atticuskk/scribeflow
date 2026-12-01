@@ -17,14 +17,24 @@ struct BackendEventTests {
         #expect(started.resumed)
         #expect(events[2] == .segment(SegmentProgress(index: 1, count: 30, startPage: 1, endPage: 16, state: .skipped)))
         #expect(events[3] == .diagnostics(section: "ocr", values: ["引擎": "MinerU", "服务": "http://127.0.0.1:50123"]))
-        guard case let .completed(result) = events[6] else { Issue.record("expected completed"); return }
+        #expect(
+            events[5]
+                == .segment(
+                    SegmentProgress(
+                        index: 2, count: 30, startPage: 17, endPage: 32, state: .done,
+                        seconds: 18.5, rssMB: 3420, etaSeconds: 518.0
+                    )
+                )
+        )
+        #expect(events[6] == .aiProgress(AIProgress(done: 3, total: 10)))
+        guard case let .completed(result) = events[7] else { Issue.record("expected completed"); return }
         #expect(result.markdownFiles == 13)
         #expect(result.chapters == 12)
         #expect(result.warnings.count == 1)
-        guard case let .failed(failure) = events[7] else { Issue.record("expected failed"); return }
+        guard case let .failed(failure) = events[8] else { Issue.record("expected failed"); return }
         #expect(failure.errorCode == .ocrServer)
         #expect(failure.resumable)
-        guard case let .failed(invalid) = events[8] else { Issue.record("expected failed"); return }
+        guard case let .failed(invalid) = events[9] else { Issue.record("expected failed"); return }
         #expect(invalid.log == nil)
         #expect(invalid.errorCode == .invalidInput)
     }

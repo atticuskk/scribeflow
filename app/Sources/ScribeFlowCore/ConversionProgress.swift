@@ -16,8 +16,16 @@ public struct ConversionProgress: Equatable, Sendable {
     public var pageCount = 0
     public var segmentCount = 0
     public var finishedSegments = 0
+    public var completedPages = 0
     public var resumed = false
+    public var rssMB: Int?
+    public var etaSeconds: Double?
+    public var aiDone = 0
+    public var aiTotal = 0
     public var diagnostics: [String: [String: String]] = [:]
+
+    private var measuredPages = 0
+    private var measuredSeconds = 0.0
 
     public init() {}
 
@@ -25,13 +33,43 @@ public struct ConversionProgress: Equatable, Sendable {
         phase == .running || phase == .cancelling
     }
 
-    /// OCR 占绝大部分耗时，所以进度按已完成分段计算；OCR 之后的阶段视为接近完成。
+    /// 平均识别速度（页/分钟），仅按本次实际执行完的分段计算。
+    public var pagesPerMinute: Double? {
+        guard measuredPages > 0, measuredSeconds > 0.2 else { return nil }
+        return Double(measuredPages) / (measuredSeconds / 60.0)
+    }
+
+    /// 人类可读的剩余时间提示。
+    public var etaText: String? {
+        guard let eta = etaSeconds, eta >= 1 else { return nil }
+        let totalMinutes = Int((eta / 60.0).rounded())
+        if eta < 60 {
+            return "约 \(Int(eta.rounded())) 秒"
+        }
+        if totalMinutes < 60 {
+            return "约 \(totalMinutes) 分钟"
+        }
+        let hours = totalMinutes / 60
+        let mins = totalMinutes % 60
+        return mins > 0 ? "约 \(hours) 小时 \(mins) 分钟" : "约 \(hours) 小时"
+    }
+
+    /// 进度百分比。reprocess（segmentCount == 0）且在 AI 阶段时直接按 AI 分组进度计算。
     public var fraction: Double? {
+        if stage == .ai, aiTotal > 0 {
+            if segmentCount == 0 {
+                return Double(aiDone) / Double(aiTotal)
+            }
+            return 0.92 + 0.06 * (Double(aiDone) / Double(aiTotal))
+        }
         guard segmentCount > 0 else { return nil }
         let ocr = Double(finishedSegments) / Double(segmentCount)
         switch stage {
-        case .clean?, .ai?, .render?, .publish?: return 0.97
-        default: return min(ocr, 0.95)
+        case .clean?: return 0.92
+        case .ai?: return 0.94
+        case .render?: return 0.97
+        case .publish?: return 0.99
+        default: return min(ocr * 0.90, 0.90)
         }
     }
 
@@ -44,7 +82,7 @@ public struct ConversionProgress: Equatable, Sendable {
     public mutating func beginCancelling() {
         if phase == .running {
             phase = .cancelling
-            message = "正在停止…"
+            message = "正在停止并保存进度…"
         }
     }
 
@@ -58,23 +96,42 @@ public struct ConversionProgress: Equatable, Sendable {
         case let .stage(stage, text):
             self.stage = stage
             message = text
+            if stage != .ocr { etaSeconds = nil }
         case let .segment(segment):
             stage = .ocr
             segmentCount = segment.count
+            let pagesInSegment = max(0, segment.endPage - segment.startPage + 1)
             switch segment.state {
             case .running:
                 message = "正在识别第 \(segment.index)/\(segment.count) 段（第 \(segment.startPage)–\(segment.endPage) 页）"
-            case .done, .skipped:
+            case .skipped:
                 finishedSegments = min(finishedSegments + 1, segment.count)
+                completedPages = min(completedPages + pagesInSegment, pageCount > 0 ? pageCount : completedPages + pagesInSegment)
+            case .done:
+                finishedSegments = min(finishedSegments + 1, segment.count)
+                completedPages = min(completedPages + pagesInSegment, pageCount > 0 ? pageCount : completedPages + pagesInSegment)
+                if let sec = segment.seconds {
+                    measuredPages += pagesInSegment
+                    measuredSeconds += sec
+                }
+                if let rss = segment.rssMB { rssMB = rss }
+                if let eta = segment.etaSeconds { etaSeconds = eta }
             }
+        case let .aiProgress(ai):
+            stage = .ai
+            aiDone = ai.done
+            aiTotal = ai.total
+            message = "AI 清洗格式（\(ai.done)/\(ai.total) 组）"
         case let .diagnostics(section, values):
             diagnostics[section] = values
         case let .completed(result):
             phase = .succeeded(result)
             message = "已完成"
+            etaSeconds = nil
         case let .failed(failure):
             phase = .failed(failure)
             message = failure.errorCode == .cancelled ? "已停止" : "转换失败"
+            etaSeconds = nil
         }
     }
 

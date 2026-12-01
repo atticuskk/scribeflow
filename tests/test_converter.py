@@ -21,7 +21,12 @@ def book(tmp_path: Path) -> Path:
 
 
 def request(book: Path, **changes: object) -> ConvertRequest:
-    defaults: dict[str, object] = {"input_pdf": book, "output_dir": book.with_name("民法-Markdown"), "segment_pages": 2}
+    defaults: dict[str, object] = {
+        "input_pdf": book,
+        "output_dir": book.with_name("民法-Markdown"),
+        "segment_pages": 2,
+        "keep_ocr_output": True,
+    }
     return ConvertRequest(**{**defaults, **changes})  # type: ignore[arg-type]
 
 
