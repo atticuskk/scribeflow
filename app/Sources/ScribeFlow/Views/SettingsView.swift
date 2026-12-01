@@ -1,83 +1,81 @@
+import ScribeFlowCore
 import SwiftUI
 
 struct SettingsView: View {
     var body: some View {
         TabView {
-            OCRSettings().tabItem { Label("OCR", systemImage: "text.viewfinder") }
-            AISettings().tabItem { Label("AI 清洗", systemImage: "sparkles") }
-            GeneralSettings().tabItem { Label("通用", systemImage: "gearshape") }
+            OCRSettings().tabItem { Label("性能与 OCR", systemImage: "gauge.with.dots.needle.33percent") }
+            AISettingsTab().tabItem { Label("AI 清洗", systemImage: "sparkles") }
+            GeneralSettings().tabItem { Label("通用与高级", systemImage: "gearshape") }
         }
-        .frame(width: 480)
+        .frame(width: 540)
         .padding(20)
     }
 }
 
 private struct OCRSettings: View {
+    @AppStorage(Preferences.performanceProfile) private var profileRaw = PerformanceProfile.quiet.rawValue
     @AppStorage(Preferences.language) private var language = "ch"
+    @AppStorage(Preferences.ocrMethod) private var methodRaw = OCRMethod.auto.rawValue
+    @AppStorage(Preferences.formulaEnable) private var formulaEnable = true
+    @AppStorage(Preferences.tableEnable) private var tableEnable = true
     @AppStorage(Preferences.modelSource) private var modelSource = "modelscope"
-    @AppStorage(Preferences.segmentPages) private var segmentPages = 16
-    @AppStorage(Preferences.keepOCROutput) private var keepOCROutput = true
 
     var body: some View {
         Form {
-            Picker("识别语言", selection: $language) {
+            Picker("默认性能档位", selection: $profileRaw) {
+                ForEach(PerformanceProfile.allCases) { item in
+                    Text("\(item.displayName)（\(item.defaultSegmentPages) 页/批）").tag(item.rawValue)
+                }
+            }
+            Text("省心后台档位会自动限制 MinerU 线程与显存预算、降低进程优先级并在内存超阈值时平滑重启服务，16 GB 内存 Mac 推荐保持默认。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Picker("默认识别语言", selection: $language) {
                 ForEach(Preferences.languages) { Text($0.name).tag($0.id) }
             }
+
+            Picker("PDF 解析方式", selection: $methodRaw) {
+                ForEach(OCRMethod.allCases) { Text($0.displayName).tag($0.rawValue) }
+            }
+
+            Toggle("识别数学公式（人文社科书可关闭以省内存）", isOn: $formulaEnable)
+            Toggle("识别表格结构", isOn: $tableEnable)
+
             Picker("模型下载源", selection: $modelSource) {
                 Text("ModelScope（国内推荐）").tag("modelscope")
                 Text("Hugging Face").tag("huggingface")
                 Text("本地模型").tag("local")
             }
-            Stepper("每段 \(segmentPages) 页", value: $segmentPages, in: 4...64, step: 4)
-            Text("分段越小，内存占用越低、失败后重做的页数越少；分段越大，整体速度略快。")
-                .font(.caption).foregroundStyle(.secondary)
-            Toggle("在输出中保留 MinerU 原始结果", isOn: $keepOCROutput)
         }
+        .formStyle(.grouped)
     }
 }
 
-private struct AISettings: View {
-    @AppStorage(Preferences.aiModel) private var model = ""
-    @AppStorage(Preferences.aiBaseURL) private var baseURL = ""
-    @State private var apiKey = ""
-    @State private var status: String?
-
+private struct AISettingsTab: View {
     var body: some View {
-        Form {
-            TextField("模型名称", text: $model, prompt: Text("例如 gpt-4.1-mini"))
-            TextField("接口地址", text: $baseURL, prompt: Text("使用 OpenAI 默认接口时留空"))
-            SecureField("API 密钥", text: $apiKey)
-            HStack {
-                Button("保存密钥到钥匙串") { save() }
-                if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
-            }
-            Text("AI 只会返回“删除 / 合并 / 调整标题层级”三类块级操作，程序会逐条校验并记录审计，正文不会被改写。")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        .onAppear { apiKey = KeychainStore.loadAPIKey() }
-    }
-
-    private func save() {
-        do {
-            try KeychainStore.saveAPIKey(apiKey)
-            status = apiKey.isEmpty ? "已删除" : "已保存"
-        } catch {
-            status = error.localizedDescription
+        ScrollView {
+            AIConfigEditor()
+                .padding(4)
         }
     }
 }
 
 private struct GeneralSettings: View {
-    @AppStorage(Preferences.openWhenDone) private var openWhenDone = true
+    @AppStorage(Preferences.openWhenDone) private var openWhenDone = false
+    @AppStorage(Preferences.keepOCROutput) private var keepOCROutput = false
     @AppStorage(Preferences.developerMode) private var developerMode = false
 
     var body: some View {
         Form {
-            Toggle("完成后打开输出文件夹", isOn: $openWhenDone)
-            Toggle("开发者模式（显示 OCR / AI 诊断信息）", isOn: $developerMode)
+            Toggle("完成后自动在 Finder 中打开输出文件夹", isOn: $openWhenDone)
+            Toggle("在输出目录中额外保留 MinerU 原始结果（会增加磁盘占用，不影响重新生成）", isOn: $keepOCROutput)
+            Toggle("开发者模式（显示 OCR / AI 详细诊断信息）", isOn: $developerMode)
             if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
                 LabeledContent("版本", value: version)
             }
         }
+        .formStyle(.grouped)
     }
 }

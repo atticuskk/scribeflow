@@ -11,46 +11,70 @@ struct StatusSection: View {
         case .running, .cancelling:
             RunningView(progress: model.progress)
         case let .succeeded(result):
-            SuccessView(result: result)
+            SuccessBanner(result: result)
         case let .failed(failure):
             FailureView(failure: failure)
         }
     }
 }
 
-private struct RunningView: View {
+struct RunningView: View {
+    @Environment(AppModel.self) private var model
     let progress: ConversionProgress
 
     var body: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(progress.message).font(.headline)
+                    Spacer()
+                    if let fraction = progress.fraction {
+                        Text("\(Int((fraction * 100).rounded()))%")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 if let fraction = progress.fraction {
                     ProgressView(value: fraction)
                 } else {
                     ProgressView().progressViewStyle(.linear)
                 }
-                Text(progress.message).font(.headline)
-                HStack(spacing: 12) {
-                    if progress.pageCount > 0 {
-                        Text("共 \(progress.pageCount) 页 · \(progress.finishedSegments)/\(progress.segmentCount) 段已完成")
+
+                HStack(spacing: 14) {
+                    if progress.pageCount > 0 && progress.segmentCount > 0 {
+                        Text("已完成 \(progress.completedPages)/\(progress.pageCount) 页（\(progress.finishedSegments)/\(progress.segmentCount) 段）")
+                    } else if progress.aiTotal > 0 {
+                        Text("AI 清洗 \(progress.aiDone)/\(progress.aiTotal) 组")
+                    }
+                    if let speed = progress.pagesPerMinute {
+                        Text(String(format: "约 %.1f 页/分", speed))
+                    }
+                    if let eta = progress.etaText {
+                        Label("预计剩余 \(eta)", systemImage: "clock")
+                    }
+                    if let rss = progress.rssMB, rss > 0 {
+                        Label(String(format: "OCR 内存 %.1f GB", Double(rss) / 1024.0), systemImage: "memorychip")
                     }
                     if progress.resumed {
                         Label("续跑", systemImage: "arrow.clockwise").foregroundStyle(.blue)
                     }
+                    Spacer()
+                    Button("查看日志") { model.showLogSheet = true }
+                        .buttonStyle(.link)
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
-            .padding(4)
+            .padding(6)
         } label: {
             Label("正在处理", systemImage: "gearshape.2")
         }
     }
 }
 
-private struct SuccessView: View {
+private struct SuccessBanner: View {
     @Environment(AppModel.self) private var model
-    @AppStorage(Preferences.chapterLevel) private var chapterLevel = 0
     let result: Completed
 
     var body: some View {
@@ -63,26 +87,23 @@ private struct SuccessView: View {
                     Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                 }
                 HStack {
+                    Button("进入章节工作台预览与微调") {
+                        model.openWorkbench(for: URL(fileURLWithPath: result.output, isDirectory: true))
+                    }
+                    .buttonStyle(.borderedProminent)
                     Button("打开文件夹") { model.open(path: result.output) }
                     Button("打开完整文档") { model.open(path: result.document) }
                     Button("查看日志") { model.open(path: result.log) }
                 }
-                Divider()
-                HStack {
-                    ChapterLevelPicker(level: $chapterLevel)
-                    Spacer()
-                    Button("按当前选项重新生成") { model.reprocess() }
-                        .help("复用已完成的 OCR 结果，只重新清洗和切分章节，几秒即可完成")
-                }
             }
-            .padding(4)
+            .padding(6)
         } label: {
             Label("完成", systemImage: "flag.checkered")
         }
     }
 }
 
-private struct FailureView: View {
+struct FailureView: View {
     @Environment(AppModel.self) private var model
     let failure: Failure
 
@@ -99,11 +120,13 @@ private struct FailureView: View {
                     recoveryButtons
                     Spacer()
                     if let log = failure.log {
-                        Button("查看日志") { model.open(path: log) }
+                        Button("查看完整日志") { model.open(path: log) }
+                    } else {
+                        Button("查看运行日志") { model.showLogSheet = true }
                     }
                 }
             }
-            .padding(4)
+            .padding(6)
         } label: {
             Label(failure.errorCode == .cancelled ? "已停止" : "转换失败", systemImage: "exclamationmark.bubble")
         }
@@ -111,11 +134,16 @@ private struct FailureView: View {
 
     private var hint: String? {
         switch failure.errorCode {
-        case .ocrServer: return "OCR 服务通常因内存不足退出。可以关闭其他占用内存的应用后继续，已完成的分段不会重做。"
-        case .ocrTimeout: return "单段处理时间过长。可以在设置中减小每段页数后重新开始。"
-        case .ocrUnavailable: return "应用内置的 MinerU 无法启动，请重新安装 ScribeFlow。"
-        case .aiConfig, .aiFailed: return "OCR 结果已保留。检查 AI 设置后继续，或关闭 AI 清洗。"
-        default: return failure.resumable ? "已完成的分段已保存，继续时会跳过。" : nil
+        case .ocrServer:
+            return "OCR 服务通常因内存不足退出。可切换到“省心后台”档位或关闭公式识别后继续，已完成页面不会重做。"
+        case .ocrTimeout:
+            return "单段处理时间过长。可切换到“省心后台”档位后继续转换，已完成页面会自动保留。"
+        case .ocrUnavailable:
+            return "应用内置的 MinerU 无法启动，请重新安装 ScribeFlow。"
+        case .aiConfig, .aiFailed:
+            return "OCR 结果已完整保留。可打开 AI 配置测试连接后重试，或直接不使用 AI 重新生成。"
+        default:
+            return failure.resumable ? "已完成的页面已保存，继续转换会自动跳过（即使切换性能档位也不丢进度）。" : nil
         }
     }
 
@@ -124,11 +152,17 @@ private struct FailureView: View {
         switch failure.errorCode {
         case .outputExists:
             Button("替换已有结果") { model.retry { $0.overwrite = true } }
+                .buttonStyle(.borderedProminent)
         case .workspaceConflict:
             Button("放弃旧进度，重新开始") { model.retry { $0.fresh = true } }
+                .buttonStyle(.borderedProminent)
+        case .aiConfig, .aiFailed:
+            Button("检查 AI 配置…") { model.showAIConfigSheet = true }
+                .buttonStyle(.borderedProminent)
         default:
             if failure.resumable {
-                Button("继续转换") { model.retry() }.buttonStyle(.borderedProminent)
+                Button("继续转换") { model.retry() }
+                    .buttonStyle(.borderedProminent)
             }
         }
     }

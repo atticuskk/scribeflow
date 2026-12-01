@@ -3,15 +3,20 @@ import ScribeFlowCore
 
 /// 用户偏好的键和默认值。界面通过 @AppStorage 读写，启动转换时由 `conversionOptions()` 汇总。
 enum Preferences {
-    static let segmentPages = "segmentPages"
+    static let performanceProfile = "performanceProfile"
     static let language = "ocrLanguage"
+    static let ocrMethod = "ocrMethod"
+    static let formulaEnable = "formulaEnable"
+    static let tableEnable = "tableEnable"
     static let modelSource = "modelSource"
     static let keepOCROutput = "keepOCROutput"
     static let crossPageMerge = "crossPageMerge"
     static let chapterLevel = "chapterLevel"  // 0 表示自动
     static let useAI = "useAI"
+    static let aiProvider = "aiProvider"
     static let aiModel = "aiModel"
     static let aiBaseURL = "aiBaseURL"
+    static let aiConcurrency = "aiConcurrency"
     static let openWhenDone = "openWhenDone"
     static let developerMode = "developerMode"
 
@@ -32,16 +37,21 @@ enum Preferences {
 
     static func registerDefaults(_ defaults: UserDefaults = .standard) {
         defaults.register(defaults: [
-            segmentPages: 16,
+            performanceProfile: PerformanceProfile.quiet.rawValue,
             language: "ch",
+            ocrMethod: OCRMethod.auto.rawValue,
+            formulaEnable: true,
+            tableEnable: true,
             modelSource: "modelscope",
-            keepOCROutput: true,
+            keepOCROutput: false,
             crossPageMerge: true,
             chapterLevel: 0,
             useAI: false,
+            aiProvider: "deepseek",
             aiModel: "",
             aiBaseURL: "",
-            openWhenDone: true,
+            aiConcurrency: 4,
+            openWhenDone: false,
             developerMode: false,
         ])
     }
@@ -50,25 +60,60 @@ enum Preferences {
         case aiNotConfigured
 
         var errorDescription: String? {
-            "已开启 AI 清洗，但还没有填写模型名称或 API 密钥。请在“设置 → AI 清洗”中完成配置。"
+            "尚未完成 AI 服务配置。请先选择服务商并填写模型名称和 API 密钥。"
         }
     }
 
-    static func conversionOptions(_ defaults: UserDefaults = .standard) throws -> ConversionOptions {
+    static func currentAIOptions(
+        apiKey: String,
+        defaults: UserDefaults = .standard
+    ) -> AIOptions? {
+        let model = (defaults.string(forKey: aiModel) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { return nil }
+        let baseURL = (defaults.string(forKey: aiBaseURL) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let providerID = defaults.string(forKey: aiProvider) ?? AIProviderPreset.match(baseURL: baseURL).id
+        let preset = AIProviderPreset.find(id: providerID)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveKey = trimmedKey.isEmpty && !preset.requiresAPIKey ? "ollama" : trimmedKey
+        guard !effectiveKey.isEmpty else { return nil }
+        let concurrency = max(1, defaults.integer(forKey: aiConcurrency))
+        return AIOptions(model: model, baseURL: baseURL, apiKey: effectiveKey, concurrency: concurrency)
+    }
+
+    static func conversionOptions(
+        includeAI: Bool,
+        apiKey: String,
+        chapterLevel: Int? = nil,
+        crossPageMerge: Bool? = nil,
+        pageRange: String? = nil,
+        overridesFile: URL? = nil,
+        defaults: UserDefaults = .standard
+    ) throws -> ConversionOptions {
         var options = ConversionOptions()
-        options.segmentPages = max(1, defaults.integer(forKey: segmentPages))
+        options.profile = PerformanceProfile(rawValue: defaults.string(forKey: performanceProfile) ?? "") ?? .quiet
         options.language = defaults.string(forKey: language) ?? "ch"
+        options.method = OCRMethod(rawValue: defaults.string(forKey: ocrMethod) ?? "") ?? .auto
+        options.formulaEnable = defaults.bool(forKey: formulaEnable)
+        options.tableEnable = defaults.bool(forKey: tableEnable)
         options.modelSource = defaults.string(forKey: modelSource) ?? "modelscope"
         options.keepOCROutput = defaults.bool(forKey: keepOCROutput)
-        options.crossPageMerge = defaults.bool(forKey: crossPageMerge)
-        let level = defaults.integer(forKey: chapterLevel)
-        options.chapterLevel = (1...6).contains(level) ? level : nil
-        if defaults.bool(forKey: useAI) {
-            let model = (defaults.string(forKey: aiModel) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = KeychainStore.loadAPIKey()
-            guard !model.isEmpty, !key.isEmpty else { throw OptionsError.aiNotConfigured }
-            options.ai = AIOptions(model: model, baseURL: defaults.string(forKey: aiBaseURL) ?? "", apiKey: key)
+        options.crossPageMerge = crossPageMerge ?? defaults.bool(forKey: crossPageMergeKey)
+        if let explicit = chapterLevel {
+            options.chapterLevel = (1...6).contains(explicit) ? explicit : nil
+        } else {
+            let stored = defaults.integer(forKey: Self.chapterLevel)
+            options.chapterLevel = (1...6).contains(stored) ? stored : nil
+        }
+        options.pageRange = pageRange
+        options.overridesFile = overridesFile
+        if includeAI {
+            guard let ai = currentAIOptions(apiKey: apiKey, defaults: defaults) else {
+                throw OptionsError.aiNotConfigured
+            }
+            options.ai = ai
         }
         return options
     }
+
+    private static var crossPageMergeKey: String { crossPageMerge }
 }

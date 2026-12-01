@@ -13,22 +13,26 @@ struct ScribeFlowApp: App {
         WindowGroup("ScribeFlow") {
             ContentView()
                 .environment(appDelegate.model)
-                .frame(minWidth: 680, minHeight: 620)
+                .frame(minWidth: 840, minHeight: 620)
         }
-        .defaultSize(width: 760, height: 780)
+        .defaultSize(width: 980, height: 740)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("打开 PDF…") { appDelegate.model.choosePDF() }
                     .keyboardShortcut("o")
                     .disabled(appDelegate.model.progress.isActive)
-                Button("重新生成已有结果…") { appDelegate.model.chooseOutputToReprocess() }
+                Button("打开已有输出到章节工作台…") { appDelegate.model.chooseOutputToWorkbench() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                     .disabled(appDelegate.model.progress.isActive)
+                Divider()
+                Button("查看运行日志") { appDelegate.model.showLogSheet = true }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
             }
         }
 
         Settings {
             SettingsView()
+                .environment(appDelegate.model)
         }
     }
 }
