@@ -53,12 +53,16 @@ private struct OCRSettings: View {
 }
 
 private struct GeneralSettings: View {
+    @AppStorage(Preferences.headingNormalize) private var headingNormalize = true
+    @AppStorage(Preferences.crossPageMerge) private var crossPageMerge = true
     @AppStorage(Preferences.openWhenDone) private var openWhenDone = false
     @AppStorage(Preferences.keepOCROutput) private var keepOCROutput = false
     @AppStorage(Preferences.developerMode) private var developerMode = false
 
     var body: some View {
         Form {
+            Toggle("默认按书籍编号智能推断标题层级（编 / 章 / 节 / 一、）", isOn: $headingNormalize)
+            Toggle("默认合并被分页截断的中文句子", isOn: $crossPageMerge)
             Toggle("完成后自动在 Finder 中打开输出文件夹", isOn: $openWhenDone)
             Toggle("在输出目录中额外保留 MinerU 原始结果（会增加磁盘占用，不影响重新生成）", isOn: $keepOCROutput)
             Toggle("开发者模式（显示 OCR 详细诊断信息）", isOn: $developerMode)

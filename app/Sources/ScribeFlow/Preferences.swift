@@ -11,7 +11,7 @@ enum Preferences {
     static let modelSource = "modelSource"
     static let keepOCROutput = "keepOCROutput"
     static let crossPageMerge = "crossPageMerge"
-    static let chapterLevel = "chapterLevel"  // 0 表示自动
+    static let headingNormalize = "headingNormalize"
     static let openWhenDone = "openWhenDone"
     static let developerMode = "developerMode"
 
@@ -40,15 +40,28 @@ enum Preferences {
             modelSource: "modelscope",
             keepOCROutput: false,
             crossPageMerge: true,
-            chapterLevel: 0,
+            headingNormalize: true,
             openWhenDone: false,
             developerMode: false,
         ])
     }
 
+    /// 将未完成断点保存的 OCR 参数写回用户偏好，以便一键沿用上次参数续跑。
+    static func applyOCRSettings(from resume: ResumeInfo, defaults: UserDefaults = .standard) {
+        if let lang = resume.savedLanguage {
+            defaults.set(lang, forKey: language)
+        }
+        if let method = resume.savedMethod {
+            defaults.set(method.rawValue, forKey: ocrMethod)
+        }
+        defaults.set(resume.savedFormulaEnable, forKey: formulaEnable)
+        defaults.set(resume.savedTableEnable, forKey: tableEnable)
+    }
+
     static func conversionOptions(
         chapterLevel: Int? = nil,
         crossPageMerge: Bool? = nil,
+        headingNormalize: Bool? = nil,
         pageRange: String? = nil,
         overridesFile: URL? = nil,
         defaults: UserDefaults = .standard
@@ -62,11 +75,11 @@ enum Preferences {
         options.modelSource = defaults.string(forKey: modelSource) ?? "modelscope"
         options.keepOCROutput = defaults.bool(forKey: keepOCROutput)
         options.crossPageMerge = crossPageMerge ?? defaults.bool(forKey: Self.crossPageMerge)
+        options.headingNormalize = headingNormalize ?? defaults.bool(forKey: Self.headingNormalize)
         if let explicit = chapterLevel {
             options.chapterLevel = (1...6).contains(explicit) ? explicit : nil
         } else {
-            let stored = defaults.integer(forKey: Self.chapterLevel)
-            options.chapterLevel = (1...6).contains(stored) ? stored : nil
+            options.chapterLevel = nil
         }
         options.pageRange = pageRange
         options.overridesFile = overridesFile

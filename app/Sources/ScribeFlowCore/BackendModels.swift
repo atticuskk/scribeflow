@@ -84,8 +84,49 @@ public struct ResumeInfo: Codable, Equatable, Sendable {
     public var startPage: Int
     public var endPage: Int
     public var lastError: String?
+    public var ocr: [String: String]?
+
+    public var savedLanguage: String? { ocr?["language"] }
+
+    public var savedMethod: OCRMethod? {
+        guard let raw = ocr?["method"] else { return nil }
+        return OCRMethod(rawValue: raw)
+    }
+
+    public var savedFormulaEnable: Bool {
+        ocr?["formula"] != "false"
+    }
+
+    public var savedTableEnable: Bool {
+        ocr?["table"] != "false"
+    }
+
+    /// 对比未完成任务保存的 OCR 指纹与当前界面配置，返回差异项列表（空表示可直接续跑）。
+    public func ocrMismatches(
+        language: String,
+        method: OCRMethod,
+        formulaEnable: Bool,
+        tableEnable: Bool
+    ) -> [String] {
+        guard let ocr else { return [] }
+        var diffs: [String] = []
+        if let saved = ocr["language"], saved != language {
+            diffs.append("语言（上次为 \(saved)）")
+        }
+        if let saved = ocr["method"], saved != method.rawValue {
+            diffs.append("解析方式（上次为 \(saved)）")
+        }
+        if savedFormulaEnable != formulaEnable {
+            diffs.append("数学公式识别（上次为\(savedFormulaEnable ? "开" : "关")）")
+        }
+        if savedTableEnable != tableEnable {
+            diffs.append("表格结构识别（上次为\(savedTableEnable ? "开" : "关")）")
+        }
+        return diffs
+    }
 
     enum CodingKeys: String, CodingKey {
+        case ocr
         case completedPages = "completed_pages"
         case targetPages = "target_pages"
         case completedSegments = "completed_segments"
@@ -171,10 +212,22 @@ public struct CleaningStats: Codable, Equatable, Sendable {
     public var dropped: Int
     public var merged: Int
     public var levelsChanged: Int
+    public var demoted: Int
     public var userOverrides: Int
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ocrBlocks = try container.decode(Int.self, forKey: .ocrBlocks)
+        outputBlocks = try container.decode(Int.self, forKey: .outputBlocks)
+        dropped = try container.decode(Int.self, forKey: .dropped)
+        merged = try container.decode(Int.self, forKey: .merged)
+        levelsChanged = try container.decode(Int.self, forKey: .levelsChanged)
+        demoted = try container.decodeIfPresent(Int.self, forKey: .demoted) ?? 0
+        userOverrides = try container.decode(Int.self, forKey: .userOverrides)
+    }
+
     enum CodingKeys: String, CodingKey {
-        case dropped, merged
+        case dropped, merged, demoted
         case ocrBlocks = "ocr_blocks"
         case outputBlocks = "output_blocks"
         case levelsChanged = "levels_changed"
@@ -197,12 +250,23 @@ public struct SavedCleaning: Codable, Equatable, Sendable {
     public var chapterLevel: Int?
     public var chapterLevelRequested: Int?
     public var crossPageMerge: Bool
+    public var headingNormalize: Bool
     public var headingOverrides: [String: Int]
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        chapterLevel = try container.decodeIfPresent(Int.self, forKey: .chapterLevel)
+        chapterLevelRequested = try container.decodeIfPresent(Int.self, forKey: .chapterLevelRequested)
+        crossPageMerge = try container.decodeIfPresent(Bool.self, forKey: .crossPageMerge) ?? true
+        headingNormalize = try container.decodeIfPresent(Bool.self, forKey: .headingNormalize) ?? true
+        headingOverrides = try container.decodeIfPresent([String: Int].self, forKey: .headingOverrides) ?? [:]
+    }
 
     enum CodingKeys: String, CodingKey {
         case chapterLevel = "chapter_level"
         case chapterLevelRequested = "chapter_level_requested"
         case crossPageMerge = "cross_page_merge"
+        case headingNormalize = "heading_normalize"
         case headingOverrides = "heading_overrides"
     }
 }
@@ -212,6 +276,8 @@ public struct PreviewResult: Codable, Equatable, Sendable {
     public var document: String
     public var sourcePath: String
     public var pageCount: Int
+    public var convertedPages: Int?
+    public var pageRange: String?
     public var levelCounts: [String: Int]
     public var autoLevel: Int?
     public var effectiveLevel: Int?
@@ -233,6 +299,8 @@ public struct PreviewResult: Codable, Equatable, Sendable {
         case output, document, chapters, headings, stats
         case sourcePath = "source_path"
         case pageCount = "page_count"
+        case convertedPages = "converted_pages"
+        case pageRange = "page_range"
         case levelCounts = "level_counts"
         case autoLevel = "auto_level"
         case effectiveLevel = "effective_level"

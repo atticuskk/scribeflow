@@ -49,6 +49,9 @@ struct ContentView: View {
             actions: { Button("好") { model.alertMessage = nil } },
             message: { Text(model.alertMessage ?? "") }
         )
+        .onOpenURL { url in
+            model.handleOpenURLs([url])
+        }
     }
 }
 
@@ -124,7 +127,7 @@ private struct RecentSidebar: View {
     }
 }
 
-/// 极简厚书转换主工作区：拖入即探测状态，只需关注性能档位与识别语言，章节切分与 AI 清洗放到转后工作台所见即所得调整。
+/// 极简厚书转换主工作区：拖入即探测状态（支持单本或多本队列），只需关注性能档位与识别语言，章节切分放到转后工作台所见即所得调整。
 private struct ConvertWorkspaceView: View {
     @Environment(AppModel.self) private var model
 
@@ -132,6 +135,9 @@ private struct ConvertWorkspaceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 SourceCard()
+                if !model.batchQueue.isEmpty {
+                    BatchQueueCard()
+                }
                 PreflightBanner()
                 QuickSettingsCard()
                 ActionBar()
@@ -183,14 +189,14 @@ private struct SourceCard: View {
                         .truncationMode(.middle)
                 }
             } else {
-                Text("把扫描版 PDF 拖到这里").font(.headline)
-                Text("专为数百页厚书优化：后台限流不卡顿 · 按页断点续跑 · 转完后可视化切分章节")
+                Text("把扫描版 PDF 拖到这里（支持多选排队）").font(.headline)
+                Text("专为数百页厚书优化：后台限流不卡顿 · 转换防休眠 · 按页断点续跑 · 转完后可视化切分章节")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 10) {
-                Button(model.inputPDF == nil ? "选择 PDF…" : "更换 PDF…") { model.choosePDF() }
+                Button(model.inputPDF == nil ? "选择 PDF…" : "更换 / 添加 PDF…") { model.choosePDF() }
                     .disabled(model.progress.isActive)
                 if model.inputPDF != nil {
                     Button("更改输出位置…") { model.chooseOutputParent() }
@@ -213,18 +219,110 @@ private struct SourceCard: View {
                 )
         )
         .dropDestination(for: URL.self) { urls, _ in
-            guard !model.progress.isActive, let pdf = urls.first(where: { $0.pathExtension.lowercased() == "pdf" }) else {
-                return false
-            }
-            model.selectInput(pdf)
+            guard !model.progress.isActive else { return false }
+            let pdfs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
+            guard !pdfs.isEmpty else { return false }
+            model.handleOpenURLs(pdfs)
             return true
         } isTargeted: { isTargeted = $0 }
     }
 }
 
-/// 前置状态感知条：把“撞目录 / 有未完成进度”提前展示为清晰可执行的操作，而不是点开始后弹红框报错。
+/// 多 PDF 顺序转换队列卡片：拖入或选择多本 PDF 时出现，按当前档位依次自动转换。
+private struct BatchQueueCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(model.batchQueue) { item in
+                    HStack(spacing: 8) {
+                        statusIcon(for: item.status)
+                        Text(item.title)
+                            .font(.callout)
+                            .lineLimit(1)
+                        Spacer()
+                        statusTrailing(for: item)
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Divider()
+
+                HStack {
+                    Text("批量队列将按当前性能档位与 OCR 设置依次转换，期间自动防止系统休眠。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("清空队列") { model.clearQueue() }
+                        .disabled(model.progress.isActive)
+                    Button("开始批量转换") { model.startBatchQueue() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.progress.isActive || !model.hasPendingBatchItems)
+                }
+            }
+            .padding(6)
+        } label: {
+            Label("批量转换队列（\(model.batchQueue.count) 本）", systemImage: "list.bullet.rectangle")
+        }
+    }
+
+    @ViewBuilder
+    private func statusIcon(for status: BatchItemStatus) -> some View {
+        switch status {
+        case .pending:
+            Image(systemName: "clock").foregroundStyle(.secondary)
+        case .running:
+            ProgressView().controlSize(.small)
+        case .completed:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        case .failed:
+            Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
+        }
+    }
+
+    @ViewBuilder
+    private func statusTrailing(for item: QueuedBook) -> some View {
+        switch item.status {
+        case .pending:
+            Text("等待中").font(.caption).foregroundStyle(.secondary)
+            if !model.progress.isActive {
+                Button {
+                    model.removeFromQueue(id: item.id)
+                } label: {
+                    Image(systemName: "xmark").font(.caption2)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+        case .running:
+            Text("转换中…").font(.caption).foregroundStyle(.blue)
+        case let .completed(chapters, output):
+            Text("\(chapters) 章").font(.caption).foregroundStyle(.secondary)
+            Button("进工作台") { model.openWorkbench(for: output) }
+                .controlSize(.mini)
+                .disabled(model.progress.isActive)
+        case let .failed(reason):
+            Text(reason)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .lineLimit(1)
+                .frame(maxWidth: 220, alignment: .trailing)
+        }
+    }
+}
+
+/// 前置状态感知条：把“撞目录 / 有未完成进度 / 参数不匹配 / 仅试转部分页”提前展示为清晰可执行的操作。
 private struct PreflightBanner: View {
     @Environment(AppModel.self) private var model
+    @AppStorage(Preferences.language) private var language = "ch"
+    @AppStorage(Preferences.ocrMethod) private var methodRaw = OCRMethod.auto.rawValue
+    @AppStorage(Preferences.formulaEnable) private var formulaEnable = true
+    @AppStorage(Preferences.tableEnable) private var tableEnable = true
+
+    private var currentMethod: OCRMethod {
+        OCRMethod(rawValue: methodRaw) ?? .auto
+    }
 
     var body: some View {
         if let err = model.inspectError {
@@ -238,32 +336,66 @@ private struct PreflightBanner: View {
                 EmptyView()
             case .resumable:
                 if let resume = info.resume {
-                    banner(color: .blue, icon: "arrow.clockwise.circle.fill") {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("检测到未完成进度：已识别 \(resume.completedPages)/\(resume.targetPages) 页")
-                                .font(.subheadline.weight(.medium))
-                            Text("点击“继续转换”将自动跳过已完成页面；切换性能档位也不会丢失进度。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    let mismatches = resume.ocrMismatches(
+                        language: language,
+                        method: currentMethod,
+                        formulaEnable: formulaEnable,
+                        tableEnable: tableEnable
+                    )
+                    if !mismatches.isEmpty {
+                        banner(color: .orange, icon: "exclamationmark.triangle.fill") {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("未完成进度（已识别 \(resume.completedPages)/\(resume.targetPages) 页）与当前 OCR 设置不一致")
+                                    .font(.subheadline.weight(.medium))
+                                Text("差异项：\(mismatches.joined(separator: "、"))。沿用上次参数可直接续跑，或放弃旧进度重新开始。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("重新开始") { model.startConversion(fresh: true) }
+                            Button("沿用上次参数继续") { model.restoreResumeOCRSettingsAndContinue() }
+                                .buttonStyle(.borderedProminent)
                         }
-                        Spacer()
-                        Button("重新开始") { model.startConversion(fresh: true) }
-                        Button("继续转换") { model.startConversion() }
-                            .buttonStyle(.borderedProminent)
+                    } else {
+                        banner(color: .blue, icon: "arrow.clockwise.circle.fill") {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("检测到未完成进度：已识别 \(resume.completedPages)/\(resume.targetPages) 页")
+                                    .font(.subheadline.weight(.medium))
+                                Text("点击“继续转换”将自动跳过已完成页面；切换性能档位也不会丢失进度。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("重新开始") { model.startConversion(fresh: true) }
+                            Button("继续转换") { model.startConversion() }
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
                 }
             case .completed:
                 banner(color: .green, icon: "checkmark.circle.fill") {
                     VStack(alignment: .leading, spacing: 2) {
                         let chapters = info.existing?.chapters ?? 0
-                        Text("该位置已有转换结果（\(chapters) 个章节）")
-                            .font(.subheadline.weight(.medium))
-                        Text("可以直接进入章节工作台微调切分与标题层级，无需重跑 OCR。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if let range = info.existing?.pageRange, !range.isEmpty {
+                            Text("该位置已有试转结果（第 \(range) 页，\(chapters) 个章节）")
+                                .font(.subheadline.weight(.medium))
+                            Text("可先去章节工作台确认排版效果，满意后再转换全书。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("该位置已有转换结果（\(chapters) 个章节）")
+                                .font(.subheadline.weight(.medium))
+                            Text("可以直接进入章节工作台微调切分与标题层级，无需重跑 OCR。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
-                    Button("覆盖重转") { model.startConversion(overwrite: true) }
+                    if let range = info.existing?.pageRange, !range.isEmpty {
+                        Button("转换全书") { model.startConversion(overwrite: true, forceFullRange: true) }
+                    } else {
+                        Button("覆盖重转") { model.startConversion(overwrite: true) }
+                    }
                     Button("调整章节") {
                         model.openWorkbench(for: URL(fileURLWithPath: info.output, isDirectory: true))
                     }
@@ -410,6 +542,7 @@ private struct ActionBar: View {
         switch model.inspectResult?.status {
         case .resumable: return "继续转换"
         case .completed: return "覆盖重新转换"
+        case .workspaceConflict: return "放弃旧记录并开始"
         default:
             return model.pageRangeMode == .trial10 ? "试转前 10 页" : "开始转换"
         }
@@ -427,8 +560,11 @@ private struct ActionBar: View {
             }
             Spacer()
             Button {
-                let overwrite = model.inspectResult?.status == .completed
-                model.startConversion(overwrite: overwrite)
+                let status = model.inspectResult?.status
+                model.startConversion(
+                    overwrite: status == .completed,
+                    fresh: status == .workspaceConflict
+                )
             } label: {
                 Label(primaryButtonTitle, systemImage: "play.fill")
                     .frame(minWidth: 120)

@@ -47,6 +47,15 @@ struct RunningView: View {
                     } else if progress.aiTotal > 0 {
                         Text("AI 清洗 \(progress.aiDone)/\(progress.aiTotal) 组")
                     }
+                    if let started = model.currentStepStartedAt {
+                        TimelineView(.periodic(from: started, by: 1)) { context in
+                            let elapsed = max(0, Int(context.date.timeIntervalSince(started)))
+                            if elapsed >= 2 {
+                                Label("当前步骤 \(formatElapsed(elapsed))", systemImage: "timer")
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
                     if let speed = progress.pagesPerMinute {
                         Text(String(format: "约 %.1f 页/分", speed))
                     }
@@ -70,6 +79,12 @@ struct RunningView: View {
         } label: {
             Label("正在处理", systemImage: "gearshape.2")
         }
+    }
+
+    private func formatElapsed(_ seconds: Int) -> String {
+        let mins = seconds / 60
+        let secs = seconds % 60
+        return String(format: "%02d:%02d", mins, secs)
     }
 }
 

@@ -49,8 +49,28 @@ struct NativeLogTextView: NSViewRepresentable {
         coordinator.lastRevision = currentRevision
 
         let wasNearBottom = coordinator.isNearBottom()
-        let text = store.snapshotText()
-        textView.string = text
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: NSColor.labelColor,
+        ]
+
+        if coordinator.lastFullResetRevision != store.fullResetRevision {
+            coordinator.lastFullResetRevision = store.fullResetRevision
+            coordinator.syncedCursor = store.endCursor
+            textView.string = store.snapshotText()
+            if wasNearBottom {
+                textView.scrollToEndOfDocument(nil)
+            }
+            return
+        }
+
+        let delta = store.lines(since: coordinator.syncedCursor)
+        coordinator.syncedCursor = delta.nextCursor
+        guard !delta.lines.isEmpty else { return }
+
+        let prefix = textView.string.isEmpty ? "" : "\n"
+        let appended = NSAttributedString(string: prefix + delta.lines.joined(separator: "\n"), attributes: attrs)
+        textView.textStorage?.append(appended)
         if wasNearBottom {
             textView.scrollToEndOfDocument(nil)
         }
@@ -60,6 +80,8 @@ struct NativeLogTextView: NSViewRepresentable {
         weak var textView: NSTextView?
         weak var scrollView: NSScrollView?
         var lastRevision = -1
+        var lastFullResetRevision = -1
+        var syncedCursor = 0
 
         func isNearBottom() -> Bool {
             guard let scrollView, let docView = scrollView.documentView else { return true }

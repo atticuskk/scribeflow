@@ -42,4 +42,46 @@ struct BackendProcessTests {
         #expect(outputs.last == .exited(130))
         #expect(outputs.contains(.event(.failed(Failure(code: "cancelled", message: "stopped", resumable: true, log: nil)))))
     }
+
+    private struct PingResult: Decodable, Equatable, Sendable {
+        let ok: Bool
+    }
+
+    @Test func queryTimesOutAndTerminatesHangingProcess() async throws {
+        let runtime = try script("sleep 10")
+        do {
+            _ = try await BackendQuery.runJSON(
+                .inspect(input: URL(fileURLWithPath: "/a.pdf"), output: nil),
+                runtime: runtime,
+                as: PingResult.self,
+                timeout: 0.3
+            )
+            Issue.record("expected timeout")
+        } catch let error as BackendQueryError {
+            if case .timedOut = error {
+                return
+            }
+            Issue.record("unexpected BackendQueryError: \(error)")
+        }
+    }
+
+    @Test func queryRespectsTaskCancellation() async throws {
+        let runtime = try script("sleep 10")
+        let task = Task {
+            try await BackendQuery.runJSON(
+                .inspect(input: URL(fileURLWithPath: "/a.pdf"), output: nil),
+                runtime: runtime,
+                as: PingResult.self,
+                timeout: 10
+            )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("expected cancellation")
+        } catch is CancellationError {
+            return
+        }
+    }
 }

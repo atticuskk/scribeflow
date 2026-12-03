@@ -16,7 +16,7 @@ private enum WorkbenchTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// 交互式章节切分与清洗预览工作台：所见即所得切换切分层级、单条微调误标标题、一键 AI 清洗并秒级重新生成。
+/// 交互式章节切分与清洗预览工作台：所见即所得切换切分层级、单条微调/降格/删除误标标题并秒级重新生成。
 struct ChapterWorkbenchView: View {
     @Environment(AppModel.self) private var model
     @State private var tab: WorkbenchTab = .chapters
@@ -29,6 +29,9 @@ struct ChapterWorkbenchView: View {
             }
             if case let .failed(failure) = model.progress.phase {
                 FailureView(failure: failure)
+            }
+            if let notice = model.workbenchSavedBanner, let preview = model.preview, !model.progress.isActive {
+                savedConfirmationBanner(notice: notice, preview: preview)
             }
 
             if let preview = model.preview {
@@ -79,7 +82,31 @@ struct ChapterWorkbenchView: View {
         .padding(20)
     }
 
-    // MARK: 顶部信息与层级切换条
+    // MARK: 顶部信息、保存反馈与层级切换条
+
+    private func savedConfirmationBanner(notice: String, preview: PreviewResult) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .font(.title3)
+            Text(notice)
+                .font(.subheadline.weight(.medium))
+            Spacer()
+            let tocPath = URL(fileURLWithPath: preview.output).appendingPathComponent("TOC.md").path
+            if FileManager.default.fileExists(atPath: tocPath) {
+                Button("打开目录 TOC.md") { model.open(path: tocPath) }
+                    .controlSize(.small)
+            }
+            Button("关闭") { model.dismissWorkbenchSavedBanner() }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(Color.green.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.green.opacity(0.28)))
+    }
 
     private func headerBar(preview: PreviewResult) -> some View {
         HStack(alignment: .center, spacing: 12) {
@@ -101,7 +128,14 @@ struct ChapterWorkbenchView: View {
                             .clipShape(Capsule())
                     }
                 }
-                Text("共 \(preview.pageCount) 页 · 将生成 \(preview.chapters.count) 个章节 · \(preview.headings.count) 个标题 · 清洗后 \(preview.stats.outputBlocks) 块")
+                let pageSummary: String = {
+                    if let range = preview.pageRange, !range.isEmpty {
+                        return "试转第 \(range) 页（全书 \(preview.pageCount) 页）"
+                    }
+                    return "共 \(preview.pageCount) 页"
+                }()
+                let activeHeadingCount = preview.headings.filter { $0.level > 0 }.count
+                Text("\(pageSummary) · 将生成 \(preview.chapters.count) 个章节 · \(activeHeadingCount) 个标题 · 清洗后 \(preview.stats.outputBlocks) 块")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -137,6 +171,17 @@ struct ChapterWorkbenchView: View {
 
             HStack(spacing: 16) {
                 Toggle(
+                    "智能推断标题层级",
+                    isOn: Binding(
+                        get: { model.workbenchHeadingNormalize },
+                        set: { model.updateWorkbenchHeadingNormalize($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .help("按“编 / 章 / 节 / 一、 / 1.1”等常见书籍编号模式自动区分平级标题，不改写正文")
+                .disabled(model.progress.isActive)
+
+                Toggle(
                     "合并跨页中文断句",
                     isOn: Binding(
                         get: { model.workbenchCrossPageMerge },
@@ -144,6 +189,7 @@ struct ChapterWorkbenchView: View {
                     )
                 )
                 .toggleStyle(.checkbox)
+                .disabled(model.progress.isActive)
 
                 if preview.stats.userOverrides > 0 {
                     Label("已手动微调 \(preview.stats.userOverrides) 处标题", systemImage: "pencil.circle.fill")
@@ -152,6 +198,7 @@ struct ChapterWorkbenchView: View {
                     Button("还原微调") { model.resetHeadingOverrides() }
                         .buttonStyle(.link)
                         .font(.caption)
+                        .disabled(model.progress.isActive)
                 }
 
                 Spacer()
@@ -200,7 +247,10 @@ struct ChapterWorkbenchView: View {
     // MARK: Tab 1: 章节目录预览
 
     private func chaptersList(preview: PreviewResult) -> some View {
-        List(preview.chapters) { chapter in
+        let outputRoot = URL(fileURLWithPath: preview.output, isDirectory: true)
+        return List(preview.chapters) { chapter in
+            let chapterURL = outputRoot.appendingPathComponent("chapters").appendingPathComponent(chapter.filename)
+            let canOpen = !model.workbenchDirty && FileManager.default.fileExists(atPath: chapterURL.path)
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(String(format: "%03d", chapter.index))
@@ -217,6 +267,10 @@ struct ChapterWorkbenchView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .frame(width: 64, alignment: .trailing)
+                    if canOpen {
+                        Button("打开") { model.open(path: chapterURL.path) }
+                            .controlSize(.mini)
+                    }
                 }
                 if !chapter.excerpt.isEmpty {
                     Text(chapter.excerpt)
@@ -233,7 +287,7 @@ struct ChapterWorkbenchView: View {
         .listStyle(.inset)
     }
 
-    // MARK: Tab 2: 标题层级校对（修正 OCR 错标层级）
+    // MARK: Tab 2: 标题层级校对（支持调级 / 降为正文 / 删除误标块）
 
     private func headingsCalibrationList(preview: PreviewResult) -> some View {
         let filtered = headingSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -255,12 +309,30 @@ struct ChapterWorkbenchView: View {
                         .background(Color.accentColor.opacity(0.18))
                         .foregroundStyle(Color.accentColor)
                         .clipShape(Capsule())
+                } else if heading.level == 0 {
+                    Text("正文")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.16))
+                        .foregroundStyle(.orange)
+                        .clipShape(Capsule())
+                } else if heading.level == -1 {
+                    Text("已删")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.red.opacity(0.16))
+                        .foregroundStyle(.red)
+                        .clipShape(Capsule())
                 } else {
                     Color.clear.frame(width: 46, height: 1)
                 }
 
                 Text(heading.text)
                     .font(heading.isSplitPoint ? .body.weight(.semibold) : .body)
+                    .foregroundStyle(heading.level <= 0 ? .secondary : .primary)
+                    .strikethrough(heading.level == -1)
                     .lineLimit(2)
 
                 Spacer()
@@ -287,9 +359,12 @@ struct ChapterWorkbenchView: View {
                     ForEach(1...6, id: \.self) { lv in
                         Text("H\(lv)").tag(lv)
                     }
+                    Divider()
+                    Text("降为正文").tag(0)
+                    Text("删除此块").tag(-1)
                 }
                 .labelsHidden()
-                .frame(width: 72)
+                .frame(width: 96)
                 .disabled(model.progress.isActive)
             }
             .padding(.vertical, 2)
@@ -304,9 +379,12 @@ struct ChapterWorkbenchView: View {
             Section("汇总统计") {
                 LabeledContent("原始 OCR 块数", value: "\(preview.stats.ocrBlocks)")
                 LabeledContent("清洗后保留块数", value: "\(preview.stats.outputBlocks)")
-                LabeledContent("已删除页眉 / 页码 / 广告", value: "\(preview.stats.dropped) 处")
+                LabeledContent("已删除页眉 / 页码 / 广告 / 误标块", value: "\(preview.stats.dropped) 处")
                 LabeledContent("已合并断行 / 跨页断句", value: "\(preview.stats.merged) 处")
                 LabeledContent("标题层级调整", value: "\(preview.stats.levelsChanged) 处（含手动微调 \(preview.stats.userOverrides) 处）")
+                if preview.stats.demoted > 0 {
+                    LabeledContent("误标标题降格为正文", value: "\(preview.stats.demoted) 处")
+                }
             }
 
             if !preview.auditSamples.isEmpty {
@@ -346,7 +424,7 @@ struct ChapterWorkbenchView: View {
 
     private func bottomActionBar(preview: PreviewResult) -> some View {
         HStack {
-            Text("调整切分层级和标题微调仅复用已有 OCR 块，无需重新识别，秒级完成。")
+            Text("调整切分层级、降格或删除误标标题仅复用已有 OCR 块，绝不改写正文，秒级完成。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -376,6 +454,7 @@ struct ChapterWorkbenchView: View {
         case "drop": return "删除"
         case "merge": return "合并"
         case "set_level": return "调级"
+        case "demote": return "降格"
         default: return action
         }
     }
@@ -385,6 +464,7 @@ struct ChapterWorkbenchView: View {
         case "drop": return .red
         case "merge": return .blue
         case "set_level": return .purple
+        case "demote": return .orange
         default: return .secondary
         }
     }

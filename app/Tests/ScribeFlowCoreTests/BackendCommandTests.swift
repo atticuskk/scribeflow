@@ -50,13 +50,18 @@ struct BackendCommandTests {
             output: URL(fileURLWithPath: "/out"),
             chapterLevel: 2,
             crossPageMerge: false,
-            overridesFile: URL(fileURLWithPath: "/ov.json")
+            headingNormalize: false,
+            overridesFile: URL(fileURLWithPath: "/ov.json"),
+            useSaved: false
         )
         #expect(preview.arguments == [
             "-m", "scribeflow", "preview", "/out",
-            "--chapter-level", "2", "--no-cross-page-merge",
+            "--chapter-level", "2", "--no-cross-page-merge", "--no-heading-normalize",
             "--overrides-json", "/ov.json",
         ])
         #expect(preview.environment.isEmpty)
+
+        let savedPreview = BackendCommand.preview(output: URL(fileURLWithPath: "/out"), useSaved: true)
+        #expect(savedPreview.arguments == ["-m", "scribeflow", "preview", "/out", "--use-saved"])
     }
 }

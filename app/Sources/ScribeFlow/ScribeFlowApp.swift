@@ -40,6 +40,11 @@ struct ScribeFlowApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
 
+    /// 支持从 Finder 右键“打开方式 → ScribeFlow”或把 PDF 拖到 Dock 图标直接载入。
+    func application(_ application: NSApplication, open urls: [URL]) {
+        model.handleOpenURLs(urls)
+    }
+
     /// 转换进行中直接退出会让后端和 MinerU 留在后台占用内存：先停止任务（进度会保存），等后端退出后再退出。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let waiting = model.stopBeforeQuit { sender.reply(toApplicationShouldTerminate: true) }

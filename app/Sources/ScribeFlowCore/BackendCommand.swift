@@ -9,6 +9,7 @@ public struct ConversionOptions: Equatable, Sendable {
     public var pageRange: String?
     public var chapterLevel: Int?
     public var crossPageMerge = true
+    public var headingNormalize = true
     public var keepOCROutput = false
     public var language = "ch"
     public var method: OCRMethod = .auto
@@ -27,9 +28,11 @@ public enum BackendCommand: Equatable, Sendable {
     case inspect(input: URL, output: URL?)
     case preview(
         output: URL,
-        chapterLevel: Int?,
-        crossPageMerge: Bool,
-        overridesFile: URL?
+        chapterLevel: Int? = nil,
+        crossPageMerge: Bool = true,
+        headingNormalize: Bool = true,
+        overridesFile: URL? = nil,
+        useSaved: Bool = false
     )
 
     public var arguments: [String] {
@@ -68,16 +71,23 @@ public enum BackendCommand: Equatable, Sendable {
                 arguments += ["--output", output.path]
             }
 
-        case let .preview(output, chapterLevel, crossPageMerge, overridesFile):
+        case let .preview(output, chapterLevel, crossPageMerge, headingNormalize, overridesFile, useSaved):
             arguments += ["preview", output.path]
-            if let level = chapterLevel {
-                arguments += ["--chapter-level", String(level)]
-            }
-            if !crossPageMerge {
-                arguments.append("--no-cross-page-merge")
-            }
-            if let overridesFile {
-                arguments += ["--overrides-json", overridesFile.path]
+            if useSaved {
+                arguments.append("--use-saved")
+            } else {
+                if let level = chapterLevel {
+                    arguments += ["--chapter-level", String(level)]
+                }
+                if !crossPageMerge {
+                    arguments.append("--no-cross-page-merge")
+                }
+                if !headingNormalize {
+                    arguments.append("--no-heading-normalize")
+                }
+                if let overridesFile {
+                    arguments += ["--overrides-json", overridesFile.path]
+                }
             }
         }
         return arguments
@@ -86,6 +96,7 @@ public enum BackendCommand: Equatable, Sendable {
     private func appendCleaningArguments(_ options: ConversionOptions, to arguments: inout [String]) {
         if let level = options.chapterLevel { arguments += ["--chapter-level", String(level)] }
         if !options.crossPageMerge { arguments.append("--no-cross-page-merge") }
+        if !options.headingNormalize { arguments.append("--no-heading-normalize") }
         if let overrides = options.overridesFile { arguments += ["--overrides-json", overrides.path] }
     }
 
