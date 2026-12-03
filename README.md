@@ -13,29 +13,32 @@
 | **厚书资源治理** | 内置「省心后台 / 均衡 / 全速」档位，自动限制线程与显存预算、降低进程优先级（`nice`）、每段后巡检 RSS 并在段边界平滑重启服务，16 GB Mac 边转边办公也不卡顿 |
 | **HTTP 直连 MinerU** | 整本书复用单个 `mineru-api`，通过进程内 HTTP 直连 `/tasks` 仅取回 `content_list` 与图片，跳过每段子进程冷启与调试框渲染，并自动清理服务端临时产物 |
 | **按页灵活续跑** | 每段完成即持久化；中途停止或切换性能档位（改变每段页数）都不会丢失已完成页面；支持指定页码范围（如先试转 `1-10` 页） |
-| **章节预览工作台** | 转换完成后在应用内直接看到各层级标题数量、章节目录预览（含页码跨度、字数与摘要），并可单条校对误标层级的标题，秒级应用重新生成，不再靠猜 |
+| **章节预览工作台** | 转换完成后在应用内直接看到各层级标题数量、章节目录预览（含页码跨度、字数、摘要与一键打开单章），支持按书籍编号智能推断标题层级，并可单条调整层级、降格为正文或删除误标标题，秒级应用重新生成 |
+| **厚书长任务护航** | 转换期间自动防止 macOS 系统休眠并在后台完成时通过 Dock 提醒；支持一次拖入多本 PDF 顺序批量转换及 Finder 右键「打开方式 → ScribeFlow」 |
 | **完全离线零配置** | macOS 桌面端彻底移除在线 API Key 与钥匙串依赖，零配置即可本地完成 OCR、确定性规则清洗与交互式章节微调（命令行仍可选 `--ai`） |
-| **严格保真输出** | 输出完整文档、章节文件、图片及 `manifest.json` / `audit.json` / `blocks.jsonl` / 日志；任何规则、AI 或手动标题微调都不会改写正文 |
+| **严格保真输出** | 输出完整文档、`TOC.md` 章节目录索引、章节文件、图片及 `manifest.json` / `audit.json` / `blocks.jsonl` / 日志；任何规则、AI 或人工标题微调都不会改写正文 |
 
 ## 使用桌面应用
 
-1. **拖入 PDF**：窗口自动探测总页数、扫描/文字类型及已有进度（若已有未完成进度可直接“继续转换”，若已有结果可直接“调整章节”，不再先报错再补救）。
-2. **选择档位并开始**：默认“省心后台”档位兼顾电脑流畅；可按需切换识别语言、关闭纯文科书的公式识别，或先“试转前 10 页”。转换期间实时展示页数进度、速度、预计剩余时间（ETA）与内存占用。
-3. **在章节工作台所见即所得微调**：完成后自动进入章节工作台——点击各层级标题徽标实时预览章节切分效果，也可在“标题层级校对”中微调个别错标标题，满意后点击“应用预览并更新 Markdown”。
+1. **拖入 PDF（支持多选排队）**：窗口自动探测总页数、扫描/文字类型及已有进度（若已有未完成进度且 OCR 参数不一致也会前置提示；若已有结果可直接“调整章节”）；也可从 Finder 右键「打开方式 → ScribeFlow」直接载入。
+2. **选择档位并开始**：默认“省心后台”档位兼顾电脑流畅；可按需切换识别语言、关闭纯文科书的公式识别，或先“试转前 10 页”。转换期间自动防休眠，实时展示页数进度、当前段耗时、速度、预计剩余时间（ETA）与内存占用。
+3. **在章节工作台所见即所得微调**：完成后自动进入章节工作台——点击各层级标题徽标实时预览章节切分效果，可开关“智能推断标题层级”，或在“标题层级校对”中单条调整层级、降格为正文或删除误标标题，满意后点击“应用预览并更新 Markdown”。
 
 最近处理过的厚书会保留在左侧栏，随时一键继续转换或重新打开章节工作台。详细安装与打包见 [INSTALL.md](INSTALL.md)。
 
 ## 命令行
 
 ```bash
-uv sync --extra ocr                                    # 安装 ScribeFlow 与 MinerU
-uv run scribeflow convert 书.pdf -o 书-Markdown         # 默认省心后台档位（quiet）
-uv run scribeflow convert 书.pdf -o 书-Markdown --page-range 1-10 --no-formula
-uv run scribeflow inspect 书.pdf -o 书-Markdown         # 查看页数、类型与续跑状态（JSON）
-uv run scribeflow preview 书-Markdown --chapter-level 2 # 预览章节切分与标题清单（JSON）
-uv run scribeflow reprocess 书-Markdown --chapter-level 2
-uv run scribeflow test-ai --ai-model deepseek-chat --ai-base-url https://api.deepseek.com/v1
+uv sync --extra ocr                                                # 安装 ScribeFlow 与 MinerU
+uv run --extra ocr scribeflow convert 书.pdf -o 书-Markdown         # 默认省心后台档位（quiet）
+uv run --extra ocr scribeflow convert 书.pdf -o 书-Markdown --page-range 1-10 --no-formula
+uv run --no-sync scribeflow inspect 书.pdf -o 书-Markdown           # 查看页数、类型与续跑状态（JSON）
+uv run --no-sync scribeflow preview 书-Markdown --use-saved         # 按已保存配置预览章节切分（JSON）
+uv run --no-sync scribeflow reprocess 书-Markdown --chapter-level 2
+uv run --no-sync scribeflow test-ai --ai-model deepseek-chat --ai-base-url https://api.deepseek.com/v1
 ```
+
+> 提示：使用 `uv run` 运行 OCR 时请加上 `--extra ocr` 或 `--no-sync`（或直接运行 `.venv/bin/scribeflow`），避免普通 `uv run` 在默认同步时移除 `ocr` 扩展依赖。
 
 常用参数：
 
@@ -49,7 +52,8 @@ uv run scribeflow test-ai --ai-model deepseek-chat --ai-base-url https://api.dee
 | `--rss-recycle-mb N` | MinerU 服务段边界内存重启阈值（MB），0 关闭 |
 | `--overwrite` / `--fresh` | 替换 ScribeFlow 生成的旧目录 / 放弃未完成进度重新开始 |
 | `--chapter-level 1-6` | 在第几级标题处切分章节，默认自动 |
-| `--overrides-json FILE` | 从 JSON 文件加载用户手动标题层级微调（`block_id -> 1..6`） |
+| `--no-heading-normalize` | 关闭按书籍编号结构（编/章/节/一、）自动归一化标题层级 |
+| `--overrides-json FILE` | 从 JSON 文件加载用户手动标题微调（`block_id -> 1..6` 调级、`0` 降格为正文、`-1` 删除） |
 | `--ai --ai-model M [--ai-base-url URL] [--ai-concurrency N]` | 启用并发 AI 清洗；密钥来自 `SCRIBEFLOW_AI_API_KEY` 或 `OPENAI_API_KEY` |
 | `--keep-ocr-output` | 在输出目录中额外保留 MinerU 原始结果（默认不保留以省磁盘） |
 | `--legacy-client` / `--no-shared-server` | 回退到 `mineru` CLI 子进程或每段独立服务模式 |
@@ -62,11 +66,12 @@ uv run scribeflow test-ai --ai-model deepseek-chat --ai-base-url https://api.dee
 ```text
 书-Markdown/
 ├── document.md            完整文档
+├── TOC.md                 章节目录索引（带相对链接与页码跨度）
 ├── chapters/              001-第一章-总则.md …
 ├── assets/                图片（按 OCR 分段分目录）
 └── .scribeflow/
     ├── manifest.json      输入、参数、章节、统计、警告
-    ├── audit.json         每一项删除/合并/层级调整（含规则/AI/人工来源）及被拒绝记录
+    ├── audit.json         每一项删除/降格/合并/层级调整（含规则/AI/人工来源）及被拒绝记录
     ├── blocks.jsonl       OCR 得到的全部内容块（工作台预览与重新生成的依据）
     └── logs/              每次转换、重新生成的日志
 ```

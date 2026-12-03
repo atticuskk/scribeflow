@@ -4,7 +4,7 @@
 
 - Apple Silicon（M 系列）Mac，macOS 15.0 或更高（打包的依赖要求 15.0）。
 - 首次转换需要联网下载 OCR 模型（默认从 ModelScope），模型缓存在当前用户目录；建议预留至少 10 GB 空间。
-- 可选的 AI 清洗需要一个 OpenAI 兼容服务。
+- macOS 桌面应用全程离线零配置运行；命令行如需可选 AI 清洗，可通过环境变量配置 OpenAI 兼容服务。
 
 ## 安装预构建应用
 
@@ -15,13 +15,11 @@
 
 不要修改应用包内的文件，否则签名会失效。应用改名或放在含空格、中文的路径下不影响运行。
 
-### 从 0.1.x 升级
+### 从 0.1.x / 0.2.x 升级
 
-0.2.0 的 Bundle ID 已变化，会作为一个新应用出现：
-
-- 在“设置 → AI 清洗”中重新填写 API 密钥（旧密钥仍在钥匙串的 `com.local.PDFToMarkdown` 条目中，可手动删除）。
-- 旧版生成的输出目录可以用“替换已有结果”覆盖，但不能用“重新生成”（旧版没有保存 OCR 块）。
-- 旧版未完成任务的 `.failed-*` / `.staging-*` 目录不会被续跑，可以手动删除。
+- 0.2.0 起 Bundle ID 已变化，0.1.x 会作为独立旧应用保留（旧钥匙串中的 `com.local.PDFToMarkdown` 或 0.2.0 的 `io.github.scribeflow.app` 密钥条目如不再需要可手动删除，0.3.0 桌面端已完全离线化）。
+- 旧版生成的输出目录可以用“替换已有结果”覆盖；0.2.0+ 生成的目录可直接打开章节工作台重新切分，0.1.x 目录缺少 OCR 块记录不能重新生成。
+- 0.1.x 未完成任务的 `.failed-*` / `.staging-*` 目录不会被续跑，可以手动删除。
 
 ## 从源码构建
 
@@ -49,5 +47,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer uv run --frozen python 
 
 ```bash
 uv sync --frozen --extra ocr
-uv run scribeflow convert 输入.pdf -o 输出目录
+uv run --extra ocr scribeflow convert 输入.pdf -o 输出目录
 ```
+
+> 使用 `uv run` 时建议附带 `--extra ocr`（或直接调用 `.venv/bin/scribeflow`），避免普通 `uv run` 同步时卸载 `ocr` 扩展依赖。

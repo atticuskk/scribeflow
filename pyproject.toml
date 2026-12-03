@@ -1,6 +1,6 @@
 [project]
 name = "scribeflow"
-version = "0.2.0"
+version = "0.3.0"
 description = "扫描版 PDF 转章节 Markdown：MinerU 本地 OCR + 块级保真清洗"
 readme = "README.md"
 license = "MIT"

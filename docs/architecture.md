@@ -4,8 +4,8 @@
 
 ```mermaid
 flowchart LR
-    GUI["SwiftUI 桌面端<br/>转换页 + 章节工作台"] -- "convert / reprocess --events jsonl" --> CLI[scribeflow CLI]
-    GUI -- "inspect / preview / test-ai (JSON)" --> CLI
+    GUI["SwiftUI 桌面端<br/>转换页 + 批量队列 + 章节工作台"] -- "convert / reprocess --events jsonl" --> CLI[scribeflow CLI]
+    GUI -- "inspect / preview (JSON)" --> CLI
     CLI --> C[converter / preview]
     C --> W["workspace<br/>按页区间灵活断点"]
     C --> O["ocr.MinerUEngine<br/>PerformanceProfile 资源治理"]
@@ -22,7 +22,7 @@ flowchart LR
 设计上贯穿全部代码的两条保真约束保持不变：
 
 1. **Block 是唯一的文档表示。** OCR 引擎产出 Block，之后的清洗、预览、结构分析、渲染只消费 Block。换 OCR 引擎只需实现 `OcrEngine` 协议。
-2. **正文不可改写。** 确定性规则、AI 规划器与用户在工作台的标题微调都只能提议 `Drop` / `Merge` / `SetLevel` 三类操作，由 `apply_operations` 统一校验、执行并写入 `audit.json`（标记 `rule` / `ai` / `user` 来源）。
+2. **正文不可改写。** 确定性规则、AI 规划器与用户在工作台的标题微调都只能提议 `Drop` / `DemoteHeading` / `Merge` / `SetLevel` 四类块级操作，由 `apply_operations` 统一校验、执行并写入 `audit.json`（标记 `rule` / `ai` / `user` 来源）。
 
 ## Python 模块
 
@@ -35,10 +35,10 @@ flowchart LR
 | `ocr/mineru_format.py` | MinerU `content_list` → Block，复制图片 |
 | `ocr/process.py` | 子进程在独立进程组中运行，支持 `os.setpriority` 降优先级、进程组 RSS 统计、取消整组终止与 tqdm 重绘过滤 |
 | `pdf.py` | 单会话复用的 `PdfSession`、快速文字层抽样探测 `probe`、页码范围解析 `parse_page_range` |
-| `cleaning/operations.py` | 块级操作类型（`Origin.RULE` / `AI` / `USER`）、统一校验执行与审计 |
-| `cleaning/rules.py` | 确定性规则（页眉页脚页码、广告、英文续行、跨页中文断句） |
+| `cleaning/operations.py` | 块级操作类型（`Drop` / `DemoteHeading` / `Merge` / `SetLevel`，含 `Origin.RULE` / `AI` / `USER`）、统一校验执行与审计 |
+| `cleaning/rules.py` | 确定性规则（页眉页脚页码、跨页重复页眉/页脚、广告、英文续行、链式跨页中文断句、书籍编号标题层级归一化） |
 | `cleaning/ai.py` | 并发 `AiPlanner`（`ThreadPoolExecutor` + 线程安全 `JsonCache` + 分块进度回调）与连通性测试 `test_connection` |
-| `structure.py` / `render.py` | 章节切分、Markdown 渲染 |
+| `structure.py` / `render.py` | 章节切分（含中途高一级标题归属处理）、Markdown 渲染（动态围栏、链接转义）与 `TOC.md` 目录索引 |
 | `workspace.py` | Schema v2 灵活断点工作区：按已完成页区间保存，切换性能档位或扩大页码范围时保留已完成页并仅重切剩余页 |
 | `converter.py` | `convert`、`reprocess` 与共用清洗管线 `run_cleaning_pipeline`、原子发布 |
 | `preview.py` | 只读无副作用前置探测 `inspect_target` 与实时章节切分预览 `preview_output` |
