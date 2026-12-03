@@ -321,11 +321,39 @@ class Workspace:
                 job.schema = SCHEMA_VERSION
             job.input_path = fresh_job.input_path
             job.last_error = None
+            self.cleanup_stale_files(job)
             self.save(job)
             return job, job.completed_segments > 0
         self.root.mkdir(parents=True, exist_ok=True)
         self.save(fresh_job)
         return fresh_job, False
+
+    def cleanup_stale_files(self, job: JobState) -> None:
+        """清理未完成段残留的分段 PDF，以及不再属于已完成段的孤立 blocks / assets / ocr 文件。"""
+
+        segments_dir = self.root / "segments"
+        if segments_dir.is_dir():
+            shutil.rmtree(segments_dir, ignore_errors=True)
+
+        keep_keys = {seg.key for seg in job.segments if seg.done}
+        blocks_dir = self.root / "blocks"
+        if blocks_dir.is_dir():
+            for path in blocks_dir.iterdir():
+                if path.suffix != ".jsonl" or path.stem not in keep_keys:
+                    if path.is_dir():
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        path.unlink(missing_ok=True)
+
+        for directory in (self.assets_dir, self.ocr_dir):
+            if not directory.is_dir():
+                continue
+            for entry in directory.iterdir():
+                if entry.name not in keep_keys:
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
 
     def write_segment_blocks(self, segment: SegmentRecord, blocks: list[Block]) -> None:
         path = self.segment_blocks_file(segment)

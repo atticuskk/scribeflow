@@ -27,7 +27,7 @@ from typing import Any
 
 from scribeflow import __version__, pdf
 from scribeflow.cleaning.ai import AiPlanner, AiSettings, JsonCache, redact_url
-from scribeflow.cleaning.operations import Audit, Operation, Origin, SetLevel
+from scribeflow.cleaning.operations import Audit, DemoteHeading, Drop, Operation, Origin, SetLevel
 from scribeflow.cleaning.pipeline import run_rules
 from scribeflow.cleaning.rules import default_rules
 from scribeflow.domain import Block
@@ -48,7 +48,7 @@ from scribeflow.events import (
 from scribeflow.logs import log_to_file
 from scribeflow.ocr.engine import OcrEngine, OcrSettings, SegmentJob
 from scribeflow.ocr.profile import build_profile
-from scribeflow.render import render_markdown
+from scribeflow.render import render_markdown, render_toc
 from scribeflow.structure import Chapter, choose_chapter_level, split_chapters
 from scribeflow.workspace import JobState, Workspace, now, plan_segments, read_blocks, write_blocks
 
@@ -59,7 +59,7 @@ MANIFEST_SCHEMA = 1
 
 
 class UserHeadingOverridesRule:
-    """用户从章节工作台提交的标题层级覆盖，走统一校验与审计通道，绝不改写正文。"""
+    """用户从章节工作台提交的标题微调（1..6 调级、0 降格为正文、-1 删除误标标题），统一审计且绝不改写正文。"""
 
     name = "user_overrides"
 
@@ -68,16 +68,22 @@ class UserHeadingOverridesRule:
 
     def propose(self, blocks: Sequence[Block]) -> list[Operation]:
         del blocks
-        return [
-            SetLevel(block_id, level, "用户手动调整标题层级", Origin.USER)
-            for block_id, level in self._overrides.items()
-        ]
+        operations: list[Operation] = []
+        for block_id, level in self._overrides.items():
+            if level == -1:
+                operations.append(Drop(block_id, "用户在工作台删除误标标题", Origin.USER))
+            elif level == 0:
+                operations.append(DemoteHeading(block_id, "用户在工作台降格为正文", Origin.USER))
+            else:
+                operations.append(SetLevel(block_id, level, "用户手动调整标题层级", Origin.USER))
+        return operations
 
 
 @dataclass(frozen=True, slots=True)
 class CleaningSettings:
     chapter_level: int | None = None
     cross_page_merge: bool = True
+    heading_normalize: bool = True
     ai: AiSettings | None = None
     heading_overrides: dict[str, int] = field(default_factory=dict)
 
@@ -127,13 +133,18 @@ def run_cleaning_pipeline(
     ai_cache: Path,
     sink: EventSink | None = None,
     cache_only_ai: bool = False,
+    apply_user_overrides: bool = True,
 ) -> tuple[list[Block], Audit]:
-    """执行确定性规则、可选 AI 规划与用户标题覆盖，返回清洗后的块与完整审计。"""
+    """执行确定性规则、可选 AI 规划与用户标题微调，返回清洗后的块与完整审计。"""
 
     audit = Audit()
     if sink is not None:
         sink.emit(StageChanged(Stage.CLEAN, "正在清洗页眉、页码和断行"))
-    blocks = run_rules(raw_blocks, default_rules(cross_page_merge=cleaning.cross_page_merge), audit)
+    rules = default_rules(
+        cross_page_merge=cleaning.cross_page_merge,
+        heading_normalize=cleaning.heading_normalize,
+    )
+    blocks = run_rules(raw_blocks, rules, audit)
     logger.info("清洗：%d 个块 → %d 个块", len(raw_blocks), len(blocks))
 
     if cleaning.ai is not None:
@@ -159,7 +170,7 @@ def run_cleaning_pipeline(
         )
         blocks = run_rules(blocks, [planner], audit)
 
-    if cleaning.heading_overrides:
+    if apply_user_overrides and cleaning.heading_overrides:
         blocks = run_rules(blocks, [UserHeadingOverridesRule(cleaning.heading_overrides)], audit)
 
     return blocks, audit
@@ -375,7 +386,12 @@ def _run_ocr(
     run_seconds = 0.0
     remaining_pages = sum(segment.page_count for segment in pending)
 
-    with pdf.PdfSession(source) as pdf_session, engine_factory(settings) as engine:
+    engine_instance = engine_factory(settings)
+    set_status = getattr(engine_instance, "set_status_callback", None)
+    if callable(set_status):
+        set_status(lambda msg: sink.emit(StageChanged(Stage.OCR, msg)))
+
+    with pdf.PdfSession(source) as pdf_session, engine_instance as engine:
         sink.emit(Diagnostics("ocr", engine.diagnostics()))
         for segment in pending:
             sink.emit(SegmentProgress(segment.index, count, segment.start + 1, segment.end, SegmentState.RUNNING))
@@ -462,6 +478,8 @@ def _build_and_publish(
         (chapters_dir / chapter.filename).write_text(
             render_markdown(chapter.blocks, assets_prefix="../assets"), encoding="utf-8"
         )
+    book_title = output.name.removesuffix("-Markdown") or output.name
+    (staging / "TOC.md").write_text(render_toc(book_title, chapters), encoding="utf-8")
 
     start_page, end_page = page_bounds or (0, int(context["source"]["page_count"]))
     warnings = _empty_page_warning(raw_blocks, start_page=start_page, end_page=end_page)
@@ -482,7 +500,7 @@ def _build_and_publish(
         output_dir=output,
         document=output / "document.md",
         chapters=len(chapters),
-        markdown_files=1 + len(chapters),
+        markdown_files=2 + len(chapters),
         log=final_log,
         warnings=warnings,
     )
@@ -500,6 +518,7 @@ def _manifest(
 ) -> dict[str, Any]:
     cleaning_meta: dict[str, Any] = {
         "cross_page_merge": cleaning.cross_page_merge,
+        "heading_normalize": cleaning.heading_normalize,
         "chapter_level": level,
         "chapter_level_requested": cleaning.chapter_level,
         "ai": {"model": cleaning.ai.model, "base_url": redact_url(cleaning.ai.base_url)} if cleaning.ai else None,
@@ -513,6 +532,7 @@ def _manifest(
         **context,
         "cleaning": cleaning_meta,
         "document": "document.md",
+        "toc": "TOC.md",
         "chapters": [{"index": c.index, "title": c.title, "file": f"chapters/{c.filename}"} for c in chapters],
         "stats": {
             "ocr_blocks": len(raw_blocks),
@@ -520,6 +540,7 @@ def _manifest(
             "dropped": audit.count("drop"),
             "merged": audit.count("merge"),
             "levels_changed": audit.count("set_level"),
+            "demoted": audit.count("demote"),
             "rejected": len(audit.rejected),
         },
         "warnings": warnings,

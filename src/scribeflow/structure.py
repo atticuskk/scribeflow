@@ -36,20 +36,49 @@ def choose_chapter_level(blocks: Sequence[Block], requested: int | None = None) 
 
 
 def split_chapters(blocks: Sequence[Block], level: int | None) -> list[Chapter]:
-    """在指定层级的标题处切分。第一个章节标题之前若有正文，单独成为“前言”；
-    若只有更高层级的标题（如书名），并入第一章。"""
+    """在指定层级的标题处切分。
+
+    - 第一个章节标题之前若有正文，单独成为“前言”；若只有更高层级的标题（如书名），并入第一章。
+    - 书中途出现更高层级标题（如按 H2 切章时遇到 H1“第二编”）：若随后紧接下一章且中间无正文，
+      将其并入下一章开头而非上一章末尾；若其后带有编前导言正文且后续仍有新章，则独立成章。
+    """
 
     if level is None:
         return [Chapter(1, "全文", tuple(blocks))]
     preamble: list[Block] = []
     sections: list[tuple[str, list[Block]]] = []
+    pending_higher: list[list[Block]] = []
+
     for block in blocks:
         if block.level == level:
-            sections.append((block.text or "未命名章节", [block]))
+            prefix: list[Block] = []
+            if pending_higher:
+                for group in pending_higher[:-1]:
+                    sections.append((group[0].text or "未命名章节", group))
+                last_group = pending_higher[-1]
+                if any(item.kind is not Kind.HEADING for item in last_group):
+                    sections.append((last_group[0].text or "未命名章节", last_group))
+                else:
+                    prefix = last_group
+                pending_higher = []
+            sections.append((block.text or "未命名章节", [*prefix, block]))
         elif sections:
-            sections[-1][1].append(block)
+            if block.kind is Kind.HEADING and block.level is not None and block.level < level:
+                if pending_higher and not any(item.kind is not Kind.HEADING for item in pending_higher[-1]):
+                    pending_higher[-1].append(block)
+                else:
+                    pending_higher.append([block])
+            elif pending_higher:
+                pending_higher[-1].append(block)
+            else:
+                sections[-1][1].append(block)
         else:
             preamble.append(block)
+
+    if pending_higher and sections:
+        for group in pending_higher:
+            sections[-1][1].extend(group)
+
     if not sections:
         return [Chapter(1, "全文", tuple(blocks))]
     if any(block.kind is not Kind.HEADING for block in preamble):

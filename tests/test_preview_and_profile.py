@@ -79,11 +79,26 @@ def test_flexible_resume_preserves_completed_pages_when_segment_size_changes(tmp
     assert engine.page_ranges == [(0, 2), (2, 4)]
 
     # 切档位改为每段 3 页续跑：前 2 页 [0, 2) 必须跳过，剩余 [2, 6) 重排为 [2, 5) 和 [5, 6)
-    engine2 = FakeEngine(settings=None)  # type: ignore[arg-type]
+    # 回归验证：第 2 段失败时磁盘上残留的旧 2 页 segments/s002.pdf 不得被复用到新 3 页段中
+    ws = Workspace.for_output(output)
+    stale_seg_pdf = ws.root / "segments" / "s002.pdf"
+    assert stale_seg_pdf.is_file()
+
+    seen_pdf_pages: list[int] = []
+    from pypdf import PdfReader
+
+    class VerifyingEngine(FakeEngine):
+        def recognize(self, job):  # type: ignore[no-untyped-def]
+            seen_pdf_pages.append(len(PdfReader(job.pdf).pages))
+            return super().recognize(job)
+
+    engine2 = VerifyingEngine(settings=None)  # type: ignore[arg-type]
     result = convert(ConvertRequest(input_pdf=book, output_dir=output, segment_pages=3), engine_factory=engine2)
     assert engine2.page_ranges == [(2, 5), (5, 6)]
+    assert seen_pdf_pages == [3, 1]
     assert result.chapters == 4
-    assert not Workspace.for_output(output).root.exists()
+    assert (output / "TOC.md").is_file()
+    assert not ws.root.exists()
 
 
 def test_page_range_trial_only_warns_inside_range(tmp_path: Path) -> None:
@@ -130,11 +145,30 @@ def test_inspect_and_preview_with_user_heading_overrides(tmp_path: Path) -> None
     assert len(overridden["chapters"]) == 5
     assert overridden["stats"]["user_overrides"] == 1
 
-    # 应用用户覆盖到 reprocess，验证写入 manifest 和 audit
-    redone = reprocess(output, CleaningSettings(chapter_level=1, heading_overrides={h2["id"]: 1}))
-    assert redone.chapters == 5
+    # 应用用户覆盖（含 1..6 调级、0 降格为正文、-1 删除误标标题）到 reprocess，并验证 --use-saved 单次预览
+    h1_first = next(h for h in auto_preview["headings"] if h["level"] == 1)
+    h1_last = [h for h in auto_preview["headings"] if h["level"] == 1][-1]
+    mixed_overrides = {h2["id"]: 1, h1_first["id"]: 0, h1_last["id"]: -1}
+    mixed_preview = preview_output(output, chapter_level=1, heading_overrides=mixed_overrides)
+    # 已降格(0)和已删除(-1)的原始标题仍保留在 headings 列表中，方便用户随时还原
+    levels_by_id = {h["id"]: h["level"] for h in mixed_preview["headings"]}
+    assert levels_by_id[h2["id"]] == 1
+    assert levels_by_id[h1_first["id"]] == 0
+    assert levels_by_id[h1_last["id"]] == -1
+    assert mixed_preview["stats"]["demoted"] == 1
+
+    redone = reprocess(output, CleaningSettings(chapter_level=1, heading_overrides=mixed_overrides))
+    assert redone.chapters == len(mixed_preview["chapters"])
+    assert (output / "TOC.md").is_file()
     audit = json.loads((output / META / "audit.json").read_text(encoding="utf-8"))
     assert any(entry["origin"] == "user" and entry["action"] == "set_level" for entry in audit["applied"])
+    assert any(entry["origin"] == "user" and entry["action"] == "demote" for entry in audit["applied"])
+    assert any(entry["origin"] == "user" and entry["action"] == "drop" for entry in audit["applied"])
+
+    saved_preview = preview_output(output, use_saved=True)
+    assert saved_preview["saved_cleaning"]["heading_overrides"] == mixed_overrides
+    assert {h["id"]: h["level"] for h in saved_preview["headings"]}[h1_first["id"]] == 0
+    assert saved_preview["effective_level"] == 1
 
 
 def test_concurrent_ai_planner_preserves_order_and_reports_progress(tmp_path: Path) -> None:

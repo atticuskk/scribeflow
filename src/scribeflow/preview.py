@@ -11,7 +11,14 @@ from typing import Any
 
 from scribeflow import pdf
 from scribeflow.cleaning.ai import AiSettings
-from scribeflow.converter import META, CleaningSettings, is_generated_output, run_cleaning_pipeline
+from scribeflow.cleaning.pipeline import run_rules
+from scribeflow.converter import (
+    META,
+    CleaningSettings,
+    UserHeadingOverridesRule,
+    is_generated_output,
+    run_cleaning_pipeline,
+)
 from scribeflow.domain import Block, Kind
 from scribeflow.errors import InvalidInput
 from scribeflow.structure import choose_chapter_level, split_chapters
@@ -91,9 +98,11 @@ def preview_output(
     *,
     chapter_level: int | None = None,
     cross_page_merge: bool = True,
+    heading_normalize: bool = True,
     heading_overrides: dict[str, int] | None = None,
     use_cached_ai: bool = False,
     ai_model: str | None = None,
+    use_saved: bool = False,
 ) -> dict[str, Any]:
     """基于已保存的 OCR 块实时预览章节切分树、标题清单与清洗摘要，不写入输出目录。"""
 
@@ -105,9 +114,24 @@ def preview_output(
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     raw_blocks = read_blocks(blocks_path)
-    original_levels = {block.id: block.level for block in raw_blocks if block.kind is Kind.HEADING and block.level}
 
     prev_cleaning = manifest.get("cleaning") or {}
+    saved_overrides = {
+        str(k): int(v)
+        for k, v in (prev_cleaning.get("heading_overrides") or {}).items()
+        if isinstance(v, int) and not isinstance(v, bool) and -1 <= v <= 6
+    }
+
+    if use_saved:
+        if chapter_level is None:
+            saved_req = prev_cleaning.get("chapter_level_requested")
+            if isinstance(saved_req, int) and not isinstance(saved_req, bool) and 1 <= saved_req <= 6:
+                chapter_level = saved_req
+        cross_page_merge = bool(prev_cleaning.get("cross_page_merge", True))
+        heading_normalize = bool(prev_cleaning.get("heading_normalize", True))
+        if heading_overrides is None:
+            heading_overrides = saved_overrides
+
     ai_settings: AiSettings | None = None
     ai_cache_path = output / META / "ai-cache.json"
     if use_cached_ai and ai_cache_path.is_file():
@@ -118,22 +142,26 @@ def preview_output(
     overrides = {
         str(k): int(v)
         for k, v in (heading_overrides or {}).items()
-        if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 6
+        if isinstance(v, int) and not isinstance(v, bool) and -1 <= v <= 6
     }
 
     cleaning = CleaningSettings(
         chapter_level=chapter_level,
         cross_page_merge=cross_page_merge,
+        heading_normalize=heading_normalize,
         ai=ai_settings,
         heading_overrides=overrides,
     )
-    blocks, audit = run_cleaning_pipeline(
+    pre_user_blocks, audit = run_cleaning_pipeline(
         raw_blocks,
         cleaning,
         ai_cache=ai_cache_path,
         sink=None,
         cache_only_ai=True,
+        apply_user_overrides=False,
     )
+    pre_user_headings = [b for b in pre_user_blocks if b.kind is Kind.HEADING and b.level is not None]
+    blocks = run_rules(pre_user_blocks, [UserHeadingOverridesRule(overrides)], audit) if overrides else pre_user_blocks
 
     level_counts_int: dict[int, int] = {}
     for block in blocks:
@@ -164,18 +192,30 @@ def preview_output(
             }
         )
 
-    heading_items = [
-        {
-            "id": block.id,
-            "page": block.page + 1,
-            "level": block.level,
-            "original_level": original_levels.get(block.id, block.level),
-            "text": block.text,
-            "is_split_point": effective_level is not None and block.level == effective_level,
-        }
-        for block in blocks
-        if block.kind is Kind.HEADING and block.level is not None
-    ]
+    final_by_id = {block.id: block for block in blocks}
+    heading_items = []
+    for base in pre_user_headings:
+        assert base.level is not None
+        final_block = final_by_id.get(base.id)
+        if final_block is None:
+            cur_level = -1
+            is_split = False
+        elif final_block.kind is not Kind.HEADING or final_block.level is None:
+            cur_level = 0
+            is_split = False
+        else:
+            cur_level = final_block.level
+            is_split = effective_level is not None and final_block.level == effective_level
+        heading_items.append(
+            {
+                "id": base.id,
+                "page": base.page + 1,
+                "level": cur_level,
+                "original_level": base.level,
+                "text": base.text,
+                "is_split_point": is_split,
+            }
+        )
 
     audit_samples = [
         {
@@ -189,12 +229,18 @@ def preview_output(
         for entry in audit.applied[:30]
     ]
 
-    saved_overrides = prev_cleaning.get("heading_overrides") or {}
+    source_meta = manifest.get("source") or {}
+    total_pages = int(source_meta.get("page_count", 0))
+    start_page = int(source_meta.get("start_page", 0))
+    end_page = int(source_meta.get("end_page", total_pages))
+
     return {
         "output": str(output),
         "document": str(output / "document.md"),
-        "source_path": str(manifest.get("source", {}).get("path", "")),
-        "page_count": int(manifest.get("source", {}).get("page_count", 0)),
+        "source_path": str(source_meta.get("path", "")),
+        "page_count": total_pages,
+        "converted_pages": max(0, end_page - start_page),
+        "page_range": source_meta.get("page_range"),
         "level_counts": level_counts,
         "auto_level": auto_level,
         "effective_level": effective_level,
@@ -206,6 +252,7 @@ def preview_output(
             "dropped": audit.count("drop"),
             "merged": audit.count("merge"),
             "levels_changed": audit.count("set_level"),
+            "demoted": audit.count("demote"),
             "user_overrides": len(overrides),
         },
         "audit_samples": audit_samples,
@@ -214,8 +261,9 @@ def preview_output(
             "chapter_level": prev_cleaning.get("chapter_level"),
             "chapter_level_requested": prev_cleaning.get("chapter_level_requested"),
             "cross_page_merge": bool(prev_cleaning.get("cross_page_merge", True)),
+            "heading_normalize": bool(prev_cleaning.get("heading_normalize", True)),
             "ai_model": (prev_cleaning.get("ai") or {}).get("model"),
-            "heading_overrides": {str(k): int(v) for k, v in saved_overrides.items()},
+            "heading_overrides": saved_overrides,
         },
     }
 

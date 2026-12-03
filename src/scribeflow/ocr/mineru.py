@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -46,6 +48,10 @@ CLIENT_MODULE = "mineru.cli.client"
 SERVER_MODULE = "mineru.cli.fast_api"
 TIMEOUT_ENV = "MINERU_TASK_RESULT_TIMEOUT_SECONDS"
 POLL_INTERVAL_SECONDS = 0.4
+_MODEL_DOWNLOAD_RE = re.compile(
+    r"Downloading\s+(?:Model|file|from)|Fetching\s+\d+\s+files|snapshot_download",
+    re.IGNORECASE,
+)
 
 
 def _module_available(name: str) -> bool:
@@ -106,12 +112,15 @@ class MinerUServer:
         profile: PerformanceProfile,
         rss_recycle_mb: int | None = None,
         startup_timeout: float = 600.0,
+        on_status: Callable[[str], None] | None = None,
     ) -> None:
         self._command = command
         self._env = env
         self._profile = profile
         self._rss_recycle_mb = profile.rss_recycle_mb if rss_recycle_mb is None else max(0, rss_recycle_mb)
         self._startup_timeout = startup_timeout
+        self._on_status = on_status
+        self._notified_download = False
         self._process: subprocess.Popen[str] | None = None
         self._output_root: tempfile.TemporaryDirectory[str] | None = None
         self.url = ""
@@ -152,8 +161,18 @@ class MinerUServer:
         logger.info("启动 MinerU 服务：%s（%s）", self.url, self._profile.describe())
         command = [*self._command, "--host", "127.0.0.1", "--port", str(port)]
         self._process = popen_group(command, env=env, stdin_pipe=True, niceness=self._profile.niceness)
-        pump_output(self._process, logging.getLogger("scribeflow.mineru"), "MinerU 服务")
+        pump_output(
+            self._process,
+            logging.getLogger("scribeflow.mineru"),
+            "MinerU 服务",
+            on_line=self._inspect_server_line,
+        )
         self._wait_until_healthy()
+
+    def _inspect_server_line(self, line: str) -> None:
+        if not self._notified_download and self._on_status is not None and _MODEL_DOWNLOAD_RE.search(line):
+            self._notified_download = True
+            self._on_status("首次运行正在下载 OCR 模型，请保持联网…")
 
     def _wait_until_healthy(self) -> None:
         deadline = time.monotonic() + self._startup_timeout
@@ -197,7 +216,11 @@ class MinerUEngine:
         self._server: MinerUServer | None = None
         self._env: dict[str, str] = {}
         self._needs_recycle = False
+        self._on_status: Callable[[str], None] | None = None
         self.last_rss_mb: int | None = None
+
+    def set_status_callback(self, callback: Callable[[str], None] | None) -> None:
+        self._on_status = callback
 
     @property
     def _use_direct_api(self) -> bool:
@@ -212,6 +235,7 @@ class MinerUEngine:
                 self._env,
                 profile=self.profile,
                 rss_recycle_mb=self.settings.rss_recycle_mb,
+                on_status=self._on_status,
             )
             try:
                 self._server.start()
@@ -356,11 +380,11 @@ class MinerUEngine:
                             f"第 {job.index} 段查询状态失败（HTTP {status_resp.status_code}）：{status_resp.text[:300]}"
                         )
                     payload = _json_object(status_resp)
-                    state = str(payload.get("status") or "")
+                    state = str(payload.get("status") or "").lower()
                     if state == "completed":
                         break
-                    if state == "failed":
-                        detail = str(payload.get("error") or payload.get("message") or "未知错误")
+                    if state in {"failed", "cancelled", "canceled", "error"}:
+                        detail = str(payload.get("error") or payload.get("message") or state)
                         raise OcrError(f"第 {job.index} 段 OCR 失败：{detail}")
                     if time.monotonic() >= deadline:
                         raise OcrError(

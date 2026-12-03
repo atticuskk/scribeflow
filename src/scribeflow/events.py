@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from typing import Any, ClassVar, Protocol, TextIO
@@ -120,15 +121,17 @@ class JsonLinesSink:
     def __init__(self, stream: TextIO | None = None) -> None:
         self._stream = stream or sys.stdout
         self._closed = False
+        self._lock = threading.Lock()
 
     def emit(self, event: Event) -> None:
-        if self._closed:
-            return
-        try:
-            self._stream.write(json.dumps(to_json(event), ensure_ascii=False) + "\n")
-            self._stream.flush()
-        except (BrokenPipeError, ValueError):  # GUI 已退出，读端关闭：丢弃事件，不打断清理流程
-            self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._stream.write(json.dumps(to_json(event), ensure_ascii=False) + "\n")
+                self._stream.flush()
+            except (BrokenPipeError, ValueError):  # GUI 已退出，读端关闭：丢弃事件，不打断清理流程
+                self._closed = True
 
 
 class RecordingSink:

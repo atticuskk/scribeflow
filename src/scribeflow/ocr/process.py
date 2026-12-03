@@ -197,7 +197,12 @@ def run_streaming(
             terminate_group(process, grace_seconds=0.5)
 
 
-def pump_output(process: subprocess.Popen[str], logger: logging.Logger, prefix: str) -> threading.Thread:
+def pump_output(
+    process: subprocess.Popen[str],
+    logger: logging.Logger,
+    prefix: str,
+    on_line: Callable[[str], None] | None = None,
+) -> threading.Thread:
     """后台线程持续读取长期运行进程的输出，避免管道写满阻塞。"""
 
     def pump() -> None:
@@ -205,7 +210,11 @@ def pump_output(process: subprocess.Popen[str], logger: logging.Logger, prefix: 
         progress = ProgressFilter()
         for raw in process.stdout:
             line = raw.rstrip()
-            if line and progress.keep(line):
+            if not line:
+                continue
+            if on_line is not None:
+                on_line(line)
+            if progress.keep(line):
                 logger.info("%s | %s", prefix, line)
 
     thread = threading.Thread(target=pump, name=f"{prefix}-output", daemon=True)

@@ -123,10 +123,10 @@ class PdfSession:
     ) -> None:
         self._reader = None
 
-    def write_pages(self, target: Path, start: int, end: int) -> None:
-        """把 [start, end) 页写入 target；写入过程原子化，已存在则跳过。"""
+    def write_pages(self, target: Path, start: int, end: int, *, overwrite: bool = True) -> None:
+        """把 [start, end) 页写入 target；写入过程原子化，默认覆写以防复用中断残留的旧分段。"""
 
-        if target.is_file():
+        if not overwrite and target.is_file():
             return
         if self._reader is None:
             self._reader = PdfReader(self._source, strict=False)
@@ -140,8 +140,8 @@ class PdfSession:
         temporary.replace(target)
 
 
-def write_pages(source: Path, target: Path, start: int, end: int) -> None:
-    """把 [start, end) 页写入 target；写入过程原子化，已存在则跳过。"""
+def write_pages(source: Path, target: Path, start: int, end: int, *, overwrite: bool = True) -> None:
+    """把 [start, end) 页写入 target；写入过程原子化，默认覆写以防复用中断残留的旧分段。"""
 
     with PdfSession(source) as session:
-        session.write_pages(target, start, end)
+        session.write_pages(target, start, end, overwrite=overwrite)

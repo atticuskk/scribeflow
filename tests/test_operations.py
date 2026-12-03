@@ -2,7 +2,16 @@ from __future__ import annotations
 
 import pytest
 
-from scribeflow.cleaning.operations import Audit, Drop, Merge, Origin, SetLevel, apply_operations, join_texts
+from scribeflow.cleaning.operations import (
+    Audit,
+    DemoteHeading,
+    Drop,
+    Merge,
+    Origin,
+    SetLevel,
+    apply_operations,
+    join_texts,
+)
 from scribeflow.domain import Block, Kind
 
 
@@ -66,6 +75,25 @@ def test_dropped_heading_cannot_change_level() -> None:
     audit = Audit()
     apply_operations([heading("h", "页眉")], [Drop("h", "x"), SetLevel("h", 2, "x")], audit)
     assert audit.rejected[0].why == "块不存在或已删除"
+
+
+def test_demote_heading_preserves_text_and_blocks_set_level() -> None:
+    audit = Audit()
+    result = apply_operations(
+        [heading("h", "误标的正文句子", level=2), para("p", "普通段落")],
+        [
+            DemoteHeading("h", "工作台降格", Origin.USER),
+            SetLevel("h", 1, "冲突调级", Origin.USER),
+            DemoteHeading("p", "非标题降格", Origin.USER),
+        ],
+        audit,
+    )
+    assert result[0].kind is Kind.PARAGRAPH
+    assert result[0].level is None
+    assert result[0].text == "误标的正文句子"
+    assert [e.action for e in audit.applied] == ["demote"]
+    assert audit.applied[0].detail == "H2 -> 正文"
+    assert [r.why for r in audit.rejected] == ["只能降格已有标题", "块已降格为正文"]
 
 
 @pytest.mark.parametrize(

@@ -44,10 +44,10 @@ def _load_overrides(path: Path | None) -> dict[str, int]:
     except (OSError, json.JSONDecodeError) as exc:
         raise InvalidInput(f"无法读取标题覆盖文件：{path}（{exc}）") from exc
     if not isinstance(raw, dict):
-        raise InvalidInput("标题覆盖文件必须是 JSON 对象（block_id -> 1..6）。")
+        raise InvalidInput("标题覆盖文件必须是 JSON 对象（block_id -> -1..6）。")
     overrides: dict[str, int] = {}
     for key, value in raw.items():
-        if not isinstance(key, str) or not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 6:
+        if not isinstance(key, str) or not isinstance(value, int) or isinstance(value, bool) or not -1 <= value <= 6:
             raise InvalidInput(f"无效的标题层级覆盖：{key!r} -> {value!r}")
         overrides[key] = value
     return overrides
@@ -59,7 +59,12 @@ def _add_cleaning_options(parser: argparse.ArgumentParser) -> None:
         "--chapter-level", type=int, choices=range(1, 7), metavar="1-6", help="在第几级标题处切分章节；默认自动选择"
     )
     group.add_argument("--no-cross-page-merge", action="store_true", help="不合并被分页截断的中文句子")
-    group.add_argument("--overrides-json", type=Path, help="用户手动标题层级覆盖 JSON 文件（block_id -> 1..6）")
+    group.add_argument("--no-heading-normalize", action="store_true", help="不按书籍编号结构自动归一化标题层级")
+    group.add_argument(
+        "--overrides-json",
+        type=Path,
+        help="用户手动标题微调 JSON 文件（block_id -> 1..6 调级、0 降格为正文、-1 删除）",
+    )
     group.add_argument("--ai", action="store_true", help="启用在线 AI 清洗（默认关闭，会把内容块发送给服务）")
     group.add_argument("--ai-model", help="模型名；也可用 SCRIBEFLOW_AI_MODEL 或 OPENAI_MODEL")
     group.add_argument("--ai-base-url", help="OpenAI 兼容接口地址；也可用 SCRIBEFLOW_AI_BASE_URL 或 OPENAI_BASE_URL")
@@ -112,7 +117,9 @@ def build_parser() -> argparse.ArgumentParser:
     preview_cmd.add_argument("output", type=Path, help="ScribeFlow 生成的输出目录")
     preview_cmd.add_argument("--chapter-level", type=int, choices=range(1, 7), metavar="1-6")
     preview_cmd.add_argument("--no-cross-page-merge", action="store_true")
+    preview_cmd.add_argument("--no-heading-normalize", action="store_true")
     preview_cmd.add_argument("--overrides-json", type=Path, default=None)
+    preview_cmd.add_argument("--use-saved", action="store_true", help="直接读取并应用已保存的清洗与标题微调配置")
     preview_cmd.add_argument("--use-cached-ai", action="store_true", help="若存在对应模型的 AI 缓存，一并纳入预览")
     preview_cmd.add_argument("--ai-model", default=None)
 
@@ -142,6 +149,7 @@ def _cleaning(args: argparse.Namespace) -> CleaningSettings:
     return CleaningSettings(
         chapter_level=args.chapter_level,
         cross_page_merge=not args.no_cross_page_merge,
+        heading_normalize=not args.no_heading_normalize,
         ai=ai,
         heading_overrides=_load_overrides(args.overrides_json),
     )
@@ -177,15 +185,17 @@ def _run_utility(args: argparse.Namespace) -> int:
             _print_json(inspect_target(args.input, args.output))
             return 0
         if args.command == "preview":
-            overrides = _load_overrides(args.overrides_json)
+            overrides = _load_overrides(args.overrides_json) if args.overrides_json is not None else None
             _print_json(
                 preview_output(
                     args.output,
                     chapter_level=args.chapter_level,
                     cross_page_merge=not args.no_cross_page_merge,
+                    heading_normalize=not args.no_heading_normalize,
                     heading_overrides=overrides,
                     use_cached_ai=bool(args.use_cached_ai),
                     ai_model=args.ai_model,
+                    use_saved=bool(args.use_saved),
                 )
             )
             return 0
